@@ -1,4 +1,4 @@
-import { decryptedResponse } from './attachment-crypto.js';
+import { directPath, downloadAttachment } from './attachment-download.js';
 import { createAssetCache } from './asset-cache.js';
 import { cachedAttachment } from './attachment-cache.js';
 import { resetCache, tokenId } from './device-cache.js';
@@ -27,21 +27,6 @@ async function cacheOwner(event, url) {
   } catch { return null; }
 }
 
-async function downloadAttachment(request) {
-  const headers = new Headers(request.headers);
-  headers.set('x-edgechat-file', 'descriptor');
-  const descriptor = await fetch(request.url, { headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: request.signal });
-  // 未启用直传时服务端返回普通文件；专用响应头区分描述符与用户上传的 JSON。
-  if (descriptor.headers.get('x-edgechat-descriptor') !== 'v2') return descriptor;
-  const info = await descriptor.json();
-  return decryptedResponse(info, request.headers.get('range'), async (offset, length) => {
-    const res = await fetch(info.url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` },
-      credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal: request.signal });
-    if (res.status !== 206 || !res.body) throw new Error('附件分块读取失败');
-    return res.body;
-  });
-}
-
 self.addEventListener('install', (event) => {
   event.waitUntil(publicAssets.install().then(() => self.skipWaiting()));
 });
@@ -64,7 +49,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (url.pathname.startsWith('/files/')) {
-    const direct = /^\/files\/\d+(?:%2f|\/)direct-v2(?:%2f|\/)[a-f0-9-]{36}$/i.test(url.pathname);
+    // A window started before activation may already be reading encrypted
+    // chunks itself. Neither descriptors nor ciphertext are plaintext cache entries.
+    if (request.headers.has('x-edgechat-file')) return;
+    const direct = directPath.test(url.pathname);
     const download = direct ? downloadAttachment : file => fetch(file);
     event.respondWith(cacheOwner(event, url).then(owner => cachedAttachment(request, owner, download)));
     return;

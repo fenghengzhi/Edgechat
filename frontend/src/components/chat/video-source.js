@@ -1,10 +1,24 @@
 export const MAX_VIDEO_BLOB_BYTES = 50 * 1024 * 1024;
 
+async function fetchVideo(src, options) {
+  // On a first visit the service worker may still be installing when a
+  // native range load fails. Use the same authenticated reader in the page.
+  if (typeof location !== 'undefined' && !navigator.serviceWorker?.controller && globalThis.crypto?.subtle) {
+    const url = new URL(src, location.href);
+    if (url.origin === location.origin && /direct-v2/i.test(url.pathname)) {
+      const modulePath = '/attachment-download.js';
+      const { directPath, downloadAttachment } = await import(/* @vite-ignore */ modulePath);
+      if (directPath.test(url.pathname)) return downloadAttachment(new Request(url, options));
+    }
+  }
+  return fetch(src, options);
+}
+
 // MP4 metadata may be at the end of the file. If the browser's range reader
 // fails, let it seek inside a complete, verified-length local object instead.
 export async function readVideoBlob(src, size, signal, refresh = false) {
   if (size > MAX_VIDEO_BLOB_BYTES) throw new Error('Video too large');
-  const response = await fetch(src, {
+  const response = await fetchVideo(src, {
     signal, credentials: 'same-origin', referrerPolicy: 'no-referrer', redirect: 'error',
     cache: refresh ? 'reload' : 'default',
   });

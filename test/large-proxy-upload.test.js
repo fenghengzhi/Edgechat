@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import initSqlJs from 'sql.js';
-import { CHUNK_BYTES, chunkCount, encode64, partBytes } from '../frontend/public/attachment-crypto.js';
+import { CHUNK_BYTES, chunkCount, cipherSize, decode64, encode64, partBytes } from '../frontend/public/attachment-crypto.js';
+import { downloadAttachment } from '../frontend/public/attachment-download.js';
 import { saveUploadedFile } from '../worker/src/api/upload.js';
 import { getUploadedFileMetadata } from '../worker/src/data/uploaded-files.js';
 import { isDirectFile, serveDirectFile } from '../worker/src/storage/direct-read.ts';
@@ -96,4 +97,115 @@ test('R2 proxy aborts an interrupted multipart upload without publishing it', as
   assert.equal(state.aborted, 1);
   assert.equal(state.completed, 0);
   assert.equal(await getUploadedFileMetadata(env.DB, state.key), null);
+});
+
+test('large proxy videos can be decrypted by the browser without direct R2 credentials', async t => {
+  const { env } = await fixture(t);
+  const { file } = await saveUploadedFile(env, session, attachment());
+  const meta = await getUploadedFileMetadata(env.DB, file.key);
+  const url = `https://chat.test/files/${encodeURIComponent(file.key)}?token=test-session`;
+  const serve = request => serveDirectFile(env, file.key, meta, request, 'inline');
+  const get = headers => serve(new Request(url, { headers }));
+  const total = cipherSize(limit);
+  const stride = partBytes(limit, 0);
+  const last = chunkCount(limit) - 1;
+  const partRange = i => `bytes=${i * stride}-${i * stride + partBytes(limit, i) - 1}`;
+
+  await t.test('only opted-in clients receive a private per-file descriptor', async () => {
+    for (const optIn of [{ 'x-edgechat-file': 'descriptor' }, { 'x-edgechat-proxy': 'v2' }]) {
+      const plain = await get({ ...optIn, range: 'bytes=-1' });
+      assert.equal(plain.status, 206);
+      assert.equal(plain.headers.get('content-type'), video);
+      assert.equal(plain.headers.has('x-edgechat-descriptor'), false);
+      assert.deepEqual(new Uint8Array(await plain.arrayBuffer()), Uint8Array.of(101 + last));
+    }
+    const response = await get({ 'x-edgechat-file': 'descriptor', 'x-edgechat-proxy': 'v2' });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-edgechat-descriptor'), 'proxy-v2');
+    assert.match(response.headers.get('cache-control'), /no-store/);
+    const info = await response.json();
+    assert.equal(info.key, file.key);
+    assert.equal(info.size, limit);
+    assert.equal(info.headers['content-type'], video);
+    assert.equal(decode64(info.secret).length, 32);
+    assert.equal('url' in info, false);
+    assert.equal(JSON.stringify(info).includes('test-session'), false);
+  });
+
+  await t.test('ciphertext ranges must describe exactly one whole encrypted part', async t => {
+    const read = t.mock.method(env.FILES, 'get');
+    for (const range of [
+      null, 'bytes=0-', 'bytes=-1', 'bytes=0-1,3-4', 'bytes=0-NaN',
+      `bytes=1-${stride}`, `bytes=0-${stride - 2}`, `bytes=0-${2 * stride - 1}`,
+      `bytes=${last * stride}-${total}`, `bytes=${total}-${total + 1}`,
+    ]) {
+      const response = await get({ 'x-edgechat-file': 'ciphertext-v2', ...(range ? { range } : {}) });
+      assert.equal(response.status, 416, String(range));
+      assert.equal(response.headers.get('content-range'), `bytes */${total}`);
+    }
+    assert.equal(read.mock.callCount(), 0);
+  });
+
+  await t.test('cross-part seeks and the last byte fetch only the required encrypted ranges', async t => {
+    const ranges = [];
+    t.mock.method(globalThis, 'fetch', async (input, init) => {
+      const request = new Request(input, init);
+      assert.equal(request.method, 'GET');
+      assert.equal(request.url, url);
+      const response = await serve(request);
+      if (request.headers.get('x-edgechat-file') === 'descriptor') {
+        assert.equal(response.headers.get('x-edgechat-descriptor'), 'proxy-v2');
+      } else {
+        assert.equal(request.headers.get('x-edgechat-file'), 'ciphertext-v2');
+        const range = request.headers.get('range');
+        ranges.push(range);
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get('content-type'), 'application/octet-stream');
+        assert.match(response.headers.get('cache-control'), /no-store/);
+        assert.equal(response.headers.get('content-range'), `${range.replace('=', ' ')}/${total}`);
+      }
+      return response;
+    });
+    for (const [range, expected, parts] of [
+      [`bytes=${CHUNK_BYTES - 1}-${CHUNK_BYTES + 1}`, [101, 2, 0], [0, 1]],
+      ['bytes=-1', [101 + last], [last]],
+    ]) {
+      const response = await downloadAttachment(new Request(url, { headers: { range } }));
+      assert.equal(response.status, 206);
+      assert.equal(response.headers.get('content-type'), video);
+      assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.from(expected));
+      assert.deepEqual(ranges.splice(0), parts.map(partRange));
+    }
+  });
+
+  await t.test('only the interrupted part is retried and revoked access stops the download', async t => {
+    const ranges = [];
+    let failure;
+    t.mock.method(globalThis, 'fetch', async (input, init) => {
+      const request = new Request(input, init);
+      if (request.headers.get('x-edgechat-file') === 'descriptor') return serve(request);
+      const range = request.headers.get('range');
+      ranges.push(range);
+      if (failure === 'revoked') return new Response('Forbidden', { status: 403 });
+      if (ranges.length === 2) {
+        if (failure === 'unavailable') return new Response('Unavailable', { status: 503 });
+        // A successful status and correct range header can still hide a dropped body.
+        return new Response(new Uint8Array(20), {
+          status: 206, headers: { 'content-range': `${range.replace('=', ' ')}/${total}` },
+        });
+      }
+      return serve(request);
+    });
+    const request = new Request(url, { headers: { range: `bytes=${CHUNK_BYTES - 1}-${CHUNK_BYTES}` } });
+    for (failure of ['unavailable', 'truncated']) {
+      const response = await downloadAttachment(request);
+      assert.equal(response.status, 206);
+      assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(101, 2));
+      assert.deepEqual(ranges.splice(0), [0, 1, 1].map(partRange));
+    }
+    failure = 'revoked';
+    const response = await downloadAttachment(request);
+    assert.equal(response.status, 403);
+    assert.deepEqual(ranges, [partRange(0)]);
+  });
 });

@@ -13,7 +13,7 @@ export async function appAssets(dir) {
   }
   const shell = html.replace('</head>', '<meta name="edgechat-offline" content="1"></head>');
   const paths = (await readdir(dir, { recursive: true })).map(path => path.replaceAll('\\', '/'))
-    .filter(path => /^(?:assets\/[\w.-]+\.(?:js|css|woff2?|svg|png|webp)|vendor\/vditor\/dist\/(?:js|css)\/[\w./-]+\.(?:js|css)|icon-(?:192|512)\.png|(?:logo|github)\.svg|manifest\.json|attachment-crypto\.js)$/.test(path))
+    .filter(path => /^(?:assets\/[\w.-]+\.(?:js|css|woff2?|svg|png|webp)|vendor\/vditor\/dist\/(?:js|css)\/[\w./-]+\.(?:js|css)|icon-(?:192|512)\.png|(?:logo|github)\.svg|manifest\.json|attachment-(?:crypto|download)\.js)$/.test(path))
     .sort();
   const files = Object.fromEntries(await Promise.all(paths.map(async path => [`/${path}`, digest(await readFile(join(dir, path)))])));
   if (!files['/manifest.json'] || !Object.keys(files).some(path => path.startsWith('/assets/index-'))) {

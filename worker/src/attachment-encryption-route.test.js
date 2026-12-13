@@ -151,6 +151,28 @@ test('unauthorized attachment download is rejected before reading R2', async () 
   assert.equal(r2Read, false);
 });
 
+test('proxy descriptors and ciphertext parts independently require current attachment access', async () => {
+  const app = new Hono();
+  registerUploadRoutes(app);
+  const key = `42/direct-v2/${crypto.randomUUID()}`;
+  const url = `https://edgechat.test/files/${encodeURIComponent(key)}`;
+  let reads = 0;
+  const read = async () => { reads++; return null; };
+  const env = { DB: fileDb({ accessible: false }), SESSIONS: sessions, FILES: { head: read, get: read } };
+  for (const headers of [
+    { 'x-edgechat-file': 'descriptor', 'x-edgechat-proxy': 'v2' },
+    { 'x-edgechat-file': 'ciphertext-v2', range: 'bytes=0-19' },
+  ]) {
+    // A four-byte fixture has a single ciphertext part with a 16-byte GCM tag.
+    for (const suffix of ['', '?token=valid-session']) {
+      const response = await app.request(url + suffix, { headers }, env);
+      assert.equal(response.status, 403);
+      assert.equal(response.headers.has('x-edgechat-descriptor'), false);
+    }
+  }
+  assert.equal(reads, 0);
+});
+
 test('authorized attachment download reports when the deployment has no R2 binding', async () => {
   const app = new Hono();
   registerUploadRoutes(app);
