@@ -227,9 +227,9 @@ Docker 相关说明见 [DOCKER.md](DOCKER.md)。
 
 <br />
 
-`capacitor/` 客户端的 APK 内置 Vue Web UI，并通过少量 Kotlin 对接系统文件选择、通知、麦克风权限、通知会话跳转和外部链接。包名为 `com.aozorae.edgechat.web`，首次登录时填写自己的 EdgeChat HTTPS 服务地址，不绑定固定部署。
+APK 内置 Vue 前端，包名为 `com.aozorae.edgechat.web`。支持一对一语音和视频通话、切换前后摄像头，以及收发 APK 附件。自动模式优先直连，直连失败时使用服务端配置的 TURN。
 
-- 安装包：从 [GitHub Releases](https://github.com/aozorae/Edgechat/releases) 下载 `edgechat-*.apk`，并核对 `SHA256SUMS.txt`。
+- 从本 Fork 的 [Capacitor Android CI](https://github.com/fenghengzhi/Edgechat/actions/workflows/capacitor-android-ci.yml) 成功记录下载并解压 `edgechat-capacitor-debug`。网页部署后，手机需要安装新 APK 才能更新内置前端。
 - 首次使用：填写自己的 EdgeChat HTTPS 服务地址、账号和密码。
 - 本地构建：准备 JDK 21 与 Android SDK 36 后，运行 `npm run build:capacitor`。
 - Debug APK：`capacitor/android/app/build/outputs/apk/debug/app-debug.apk`。
@@ -237,7 +237,7 @@ Docker 相关说明见 [DOCKER.md](DOCKER.md)。
 - 发布：推送 `android-v*` 标签或手动运行 `Android Release`，使用四个 `ANDROID_KEYSTORE_*` Secrets 构建签名 APK/AAB。
 - 服务切换：退出登录后可以修改地址；切换实例时自动清理旧实例令牌。
 
-当前不包含 Room 离线数据库、WorkManager Outbox 或 FCM；应用停止接收消息时，不承诺后台即时通知。
+在设置中开启「消息和来电通知」后，后台连接会显示常驻通知。若希望进程被回收后仍能收到私信和来电提醒，可选装 [ntfy](https://ntfy.sh/)，在 ntfy 设置中开启 UnifiedPush，保留默认服务器 `ntfy.sh`，再回到 EdgeChat 启用离线推送。服务端需已启用 Web Push。提醒内容经过加密，系统强行停止或省电限制可能阻止送达。
 
 旧版 Jetpack Compose 客户端已退役。服务端继续提供 `/api/v1`。
 

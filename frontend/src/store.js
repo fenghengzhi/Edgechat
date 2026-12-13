@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import {
+  clearNativeInbox,
   getStoredNativeServerOrigin,
   isCapacitorAndroid,
   restoreStoredNativeServerOrigin,
@@ -51,6 +52,7 @@ const state = reactive({
 
 function clearAuthState() {
   loginProbeController?.abort();
+  if (isCapacitorAndroid) clearNativeInbox();
   clearStoredToken();
   state.token = '';
   state.session = null;
@@ -95,6 +97,7 @@ async function initializeSession() {
   void loadSite();
 
   if (!state.token && !hasDocumentSession) {
+    if (isCapacitorAndroid) clearNativeInbox();
     state.ready = true;
     return;
   }
@@ -106,8 +109,10 @@ async function initializeSession() {
     setStoredToken(state.token);
     void reconcileDevicePush(api, payload.session.userId).catch(() => {});
     collectLoginNetwork(payload.session);
-  } catch {
-    clearAuthState();
+  } catch (error) {
+    // A temporary outage must not unlink the Android distributor. Keep routes
+    // closed until the next successful login or session restore.
+    if (!isCapacitorAndroid || error?.status === 401 || error?.status === 403) clearAuthState();
   } finally {
     state.ready = true;
   }
@@ -115,6 +120,7 @@ async function initializeSession() {
 
 async function login(credentials) {
   const payload = await api.login(credentials);
+  if (isCapacitorAndroid && state.token !== payload.token) clearNativeInbox();
   state.token = payload.token;
   state.session = payload.session;
   state.ready = true;

@@ -44,7 +44,8 @@ export function useBrowserNotifications(options = {}) {
 		options.nativeNotifications === undefined
 			? getNativeNotificationBridge()
 			: options.nativeNotifications;
-	const storageKey = `${STORAGE_KEY_PREFIX}:${options.userId || "guest"}`;
+	const accountKey = `${STORAGE_KEY_PREFIX}:${options.userId || "guest"}`;
+	const storageKey = nativeNotifications?.origin ? `${accountKey}:${nativeNotifications.origin}` : accountKey;
 	const savedPreferences = loadPreferences(storage, storageKey);
 	const supported = computed(
 		() => Boolean(nativeNotifications) || typeof notificationApi === "function",
@@ -61,6 +62,19 @@ export function useBrowserNotifications(options = {}) {
 			(Boolean(nativeNotifications) || permission.value === "granted"),
 	);
 	const mutedRoomKeys = ref(new Set(savedPreferences.mutedRooms));
+	const backgroundError = ref(false);
+
+	async function configureNative() {
+		if (!nativeNotifications?.configure) return;
+		try {
+			const active = await nativeNotifications.configure(options.userId, enabled.value, [...mutedRoomKeys.value]);
+			backgroundError.value = enabled.value && !active;
+		} catch {
+			backgroundError.value = true;
+		}
+	}
+
+	if (enabled.value && nativeNotifications) void configureNative();
 
 	function persistPreferences() {
 		storage?.setItem(
@@ -81,6 +95,7 @@ export function useBrowserNotifications(options = {}) {
 				if (state === "denied" && enabled.value) {
 					enabled.value = false;
 					persistPreferences();
+					void configureNative();
 				}
 				return state;
 			});
@@ -125,6 +140,7 @@ export function useBrowserNotifications(options = {}) {
 		if (enabled.value) {
 			enabled.value = false;
 			persistPreferences();
+			await configureNative();
 			return notificationActionLabel.value;
 		}
 
@@ -135,6 +151,7 @@ export function useBrowserNotifications(options = {}) {
 		}
 		enabled.value = permission.value === "granted";
 		persistPreferences();
+		await configureNative();
 		return notificationActionLabel.value;
 	}
 
@@ -154,6 +171,7 @@ export function useBrowserNotifications(options = {}) {
 		}
 		mutedRoomKeys.value = nextMutedRooms;
 		persistPreferences();
+		if (enabled.value) void configureNative();
 		options.onRoomMuteChanged?.(room);
 		return nextMutedRooms.has(key);
 	}
@@ -177,12 +195,12 @@ export function useBrowserNotifications(options = {}) {
 		}
 
 		const callInvite = event?.type === 'call_invite';
-		const webDm = !nativeNotifications && room.kind === "dm";
+		const direct = room.kind === "dm";
 		const senderName = event?.sender?.displayName || event?.sender?.username || "";
 		const roomName = room.name || "EdgeChat";
 		let title = roomName;
 		let body = t(room.kind === "dm" ? "notifications.directMessage" : "notifications.groupMessage");
-		if (webDm) {
+		if (direct) {
 			title = senderName || roomName;
 			body = callInvite
 				? t(event.media === "video" ? "call.videoIncoming" : "call.incoming")
@@ -204,13 +222,16 @@ export function useBrowserNotifications(options = {}) {
 				tag: `edgechat:${browserNotificationRoomKey(room)}`,
 				roomKind: room.kind,
 				roomId: Number(room.id),
+				...(event.messageId && { messageId: Number(event.messageId) }),
+				...(direct && event.sender?.kind === "local" && event.sender.avatarUrl?.startsWith("/files/") &&
+					{ avatarUrl: event.sender.avatarUrl }),
 			});
 			return true;
 		}
 
 		const tag = `edgechat:${browserNotificationRoomKey(room)}`;
 		const notificationOptions = { body, tag, renotify: true };
-		if (webDm && event.sender?.kind === "local" && event.sender.avatarUrl?.startsWith("/files/")) {
+		if (direct && event.sender?.kind === "local" && event.sender.avatarUrl?.startsWith("/files/")) {
 			notificationOptions.icon = event.sender.avatarUrl;
 		}
 
@@ -260,6 +281,7 @@ export function useBrowserNotifications(options = {}) {
 	}
 
 	return {
+		backgroundError,
 		notificationsEnabled: enabled,
 		notificationPermission: permission,
 		notificationStateLabel,

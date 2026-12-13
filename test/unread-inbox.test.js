@@ -66,6 +66,35 @@ const messagePayload = {
 	mentionsMe: true,
 };
 
+test("notification actions wait for the signaling socket and release on disconnect", async () => {
+	let handlers;
+	const inboxStates = [];
+	const pendingRooms = [];
+	const socket = { readyState: 0, close() {} };
+	const inbox = useUnreadInbox({
+		onInboxOpen: (open) => inboxStates.push(open),
+		onPendingCall: (room) => pendingRooms.push(room),
+		openInboxConnection(callbacks) {
+			handlers = callbacks;
+			return socket;
+		},
+	});
+	inbox.connectUnreadInbox();
+	const waiting = inbox.waitForInbox();
+	socket.readyState = 1;
+	handlers.onStatus({ status: "open", socket });
+	handlers.onMessage(JSON.stringify({ type: "ready", pendingRoomId: 4 }), socket);
+	handlers.onMessage(JSON.stringify({ type: "ready", pendingRoomId: -1 }), socket);
+	assert.deepEqual(pendingRooms, [4]);
+	assert.equal(await waiting, true);
+	assert.equal(await inbox.waitForInbox(), true);
+	socket.readyState = 3;
+	const interrupted = inbox.waitForInbox();
+	inbox.disconnectUnreadInbox();
+	assert.equal(await interrupted, false);
+	assert.deepEqual(inboxStates, [false, true, false]);
+});
+
 test("前台当前会话的普通消息直接标记已读且不提示", () => {
 	const harness = createInboxHarness({
 		activeRoom: ref({ kind: "private", id: "2" }),

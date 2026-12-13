@@ -1,10 +1,6 @@
 package com.aozorae.edgechat.web.nativebridge
 
 import android.Manifest
-import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.database.Cursor
@@ -13,10 +9,7 @@ import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
-import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import com.aozorae.edgechat.web.MainActivity
-import com.aozorae.edgechat.web.R
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -29,10 +22,7 @@ import com.getcapacitor.annotation.PermissionCallback
 
 private const val NOTIFICATION_PERMISSION_ALIAS = "notifications"
 private const val MICROPHONE_PERMISSION_ALIAS = "microphone"
-private const val NOTIFICATION_CHANNEL_ID = "edgechat_messages"
-private const val NOTIFICATION_ACTION = "com.aozorae.edgechat.web.OPEN_NOTIFICATION"
-private const val EXTRA_ROOM_KIND = "roomKind"
-private const val EXTRA_ROOM_ID = "roomId"
+
 private const val MAX_FILE_BYTES = 20 * 1024 * 1024
 
 @CapacitorPlugin(
@@ -50,7 +40,6 @@ private const val MAX_FILE_BYTES = 20 * 1024 * 1024
 )
 class EdgeChatNativePlugin : Plugin() {
     override fun load() {
-        createNotificationChannel()
         emitNotificationTarget(activity.intent)
     }
 
@@ -86,6 +75,36 @@ class EdgeChatNativePlugin : Plugin() {
     }
 
     @PluginMethod
+    fun saveFile(call: PluginCall) {
+        val name = call.getString("name").orEmpty().substringAfterLast('/').substringAfterLast('\\')
+            .ifBlank { "attachment" }
+        val picker = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (name.endsWith(".apk", ignoreCase = true)) "application/vnd.android.package-archive"
+                else "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, name)
+        }
+        startActivityForResult(call, picker, "handleSaveFile")
+    }
+
+    @ActivityCallback
+    private fun handleSaveFile(call: PluginCall, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != android.app.Activity.RESULT_OK || uri == null) {
+            call.resolve(JSObject().put("cancelled", true))
+            return
+        }
+        val request = runCatching {
+            require(uri.scheme == "content")
+            AttachmentDownload.request(call.getString("origin").orEmpty(), call.getString("path").orEmpty(),
+                call.getString("token").orEmpty())
+        }.getOrNull() ?: return call.reject("Invalid attachment")
+        AttachmentDownload.save(context.contentResolver, uri, request) { saved ->
+            if (saved) call.resolve() else call.reject("Failed to save attachment")
+        }
+    }
+
+    @PluginMethod
     fun requestMicrophonePermission(call: PluginCall) {
         // 先走应用权限，再让 WebView 获取音频流，网页才能明确区分拒绝授权与设备故障。
         if (getPermissionState(MICROPHONE_PERMISSION_ALIAS) == PermissionState.GRANTED) {
@@ -117,7 +136,7 @@ class EdgeChatNativePlugin : Plugin() {
     @PluginMethod
     fun requestNotificationPermission(call: PluginCall) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            call.resolve(JSObject().put("state", "granted"))
+            call.resolve(JSObject().put("state", notificationPermissionState()))
             return
         }
         requestPermissionForAlias(
@@ -132,44 +151,81 @@ class EdgeChatNativePlugin : Plugin() {
         call.resolve(JSObject().put("state", notificationPermissionState()))
     }
 
+    override fun handleOnResume() {
+        NativeInbox.resumed = true
+        if (NativeInbox.session(context) != null) InboxService.start(context)
+    }
+
+    override fun handleOnPause() {
+        NativeInbox.resumed = false
+    }
+
+    override fun handleOnDestroy() {
+        NativeInbox.resumed = false
+        NativeInbox.chatOpen = false
+    }
+
     @PluginMethod
-    @SuppressLint("MissingPermission")
+    fun setChatOpen(call: PluginCall) {
+        NativeInbox.chatOpen = call.getBoolean("open") == true
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun configureInbox(call: PluginCall) {
+        try {
+            val next = if (call.getBoolean("enabled") == true) {
+                val muted = call.data.optJSONArray("mutedRooms")
+                InboxSession(
+                    call.getString("origin") ?: return call.reject("缺少服务地址"),
+                    call.getInt("userId") ?: return call.reject("缺少用户 ID"),
+                    call.getString("token") ?: return call.reject("缺少会话"),
+                    (0 until (muted?.length() ?: 0)).mapNotNull { muted?.optString(it) }.toSet(),
+                )
+            } else null
+            val active = NativeInbox.configure(context, next)
+            call.resolve(JSObject().put("active", active))
+        } catch (_: Exception) {
+            call.reject("无法配置后台通知")
+        }
+    }
+
+    @PluginMethod
+    fun offlinePush(call: PluginCall) {
+        try {
+            val available = OfflinePushService.available(context)
+            val enabled = call.getBoolean("enabled")
+            if (enabled != null && (!enabled || available)) NativeInbox.setOffline(context, enabled)
+            val login = NativeInbox.session(context)
+            call.resolve(JSObject().put("available", available)
+                .put("requested", !login?.pushInstance.isNullOrBlank())
+                .put("registered", !login?.endpoint.isNullOrBlank()))
+        } catch (_: Exception) {
+            call.reject("推送服务不可用")
+        }
+    }
+
+    @PluginMethod
     fun showNotification(call: PluginCall) {
-        if (notificationPermissionState() != "granted") {
-            call.resolve(JSObject().put("shown", false))
-            return
-        }
-
-        val title = call.getString("title") ?: return call.reject("通知标题不能为空")
-        val body = call.getString("body") ?: ""
-        val tag = call.getString("tag", "edgechat") ?: "edgechat"
-        val roomKind = call.getString("roomKind")
-        val roomId = call.getInt("roomId")
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            action = NOTIFICATION_ACTION
-            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(EXTRA_ROOM_KIND, roomKind)
-            putExtra(EXTRA_ROOM_ID, roomId ?: 0)
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            tag.hashCode(),
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notification = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_edgechat)
-            .setColor(context.getColor(R.color.edgechat_notification))
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .build()
-
-        NotificationManagerCompat.from(context).notify(tag, tag.hashCode(), notification)
+        val login = NativeInbox.session(context) ?: return call.resolve(JSObject().put("shown", false))
+        NativeInbox.message(context, login, call.getString("roomKind").orEmpty(),
+            call.data.optInt("roomId"), call.data.optLong("messageId"), call.getString("title").orEmpty(),
+            call.getString("body").orEmpty(), call.getString("avatarUrl"))
         call.resolve(JSObject().put("shown", true))
+    }
+
+    @PluginMethod
+    fun showIncomingCall(call: PluginCall) {
+        NativeInbox.session(context)?.let {
+            NativeInbox.incoming(context, it, call.data, call.getString("name").orEmpty())
+        }
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun dismissCall(call: PluginCall) {
+        NativeInbox.dismissCall(context, call.getString("callId").orEmpty())
+        call.resolve()
     }
 
     @PluginMethod
@@ -195,40 +251,14 @@ class EdgeChatNativePlugin : Plugin() {
 
     private fun notificationPermissionState(): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return "granted"
+            return if (NotificationManagerCompat.from(context).areNotificationsEnabled()) "granted" else "denied"
         }
         return getPermissionState(NOTIFICATION_PERMISSION_ALIAS)?.toString() ?: "prompt"
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-
-        val channel = NotificationChannel(
-            NOTIFICATION_CHANNEL_ID,
-            context.getString(R.string.notification_channel_name),
-            NotificationManager.IMPORTANCE_HIGH,
-        ).apply {
-            description = context.getString(R.string.notification_channel_description)
-        }
-        context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-    }
-
     private fun emitNotificationTarget(intent: Intent?) {
-        if (intent?.action != NOTIFICATION_ACTION) return
-
-        val roomKind = intent.getStringExtra(EXTRA_ROOM_KIND) ?: return
-        val roomId = intent.getIntExtra(EXTRA_ROOM_ID, 0)
-        if (roomId <= 0) return
-
-        // 保留事件直到网页监听器就绪，避免冷启动阶段丢失用户点击的会话目标。
-        notifyListeners(
-            "notificationOpened",
-            JSObject().put("kind", roomKind).put("id", roomId),
-            true,
-        )
-        intent.action = null
-        intent.removeExtra(EXTRA_ROOM_KIND)
-        intent.removeExtra(EXTRA_ROOM_ID)
+        val target = InboxNotifications.consume(context, intent) ?: return
+        notifyListeners("notificationOpened", target, true)
     }
 
     private data class FileMetadata(val name: String, val size: Long)

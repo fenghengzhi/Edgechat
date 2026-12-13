@@ -46,6 +46,9 @@ public class EdgeChatAndroidContractTest {
         assertNotNull(packageInfo.requestedPermissions);
         assertTrue(Arrays.asList(packageInfo.requestedPermissions).contains(Manifest.permission.RECORD_AUDIO));
         assertTrue(Arrays.asList(packageInfo.requestedPermissions).contains(Manifest.permission.MODIFY_AUDIO_SETTINGS));
+        assertTrue(Arrays.asList(packageInfo.requestedPermissions).contains(Manifest.permission.CAMERA));
+        assertTrue(Arrays.asList(packageInfo.requestedPermissions).contains(Manifest.permission.FOREGROUND_SERVICE_CAMERA));
+        assertTrue(Arrays.asList(packageInfo.requestedPermissions).contains(Manifest.permission.FOREGROUND_SERVICE_MICROPHONE));
     }
 
     @Test
@@ -132,9 +135,34 @@ public class EdgeChatAndroidContractTest {
                     + ".catch(e => window.__mediaState = 'error:' + e.name)"
             );
             assertEquals("\"audio\"", waitForJavascript(webView, "window.__mediaState", "\"audio\"", 8_000));
+            if (context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT)
+                && context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA)) {
+                verifyVideoCallCapture(webView);
+            }
         } finally {
             activity.finish();
         }
+    }
+
+    private static void verifyVideoCallCapture(WebView webView) throws InterruptedException {
+        evaluateJavascript(webView, "window.__camera='pending'; Capacitor.Plugins.EdgeChatCall"
+            + ".requestPermissions({permissions:['camera']}).then(r => window.__camera=r.camera)");
+        clickPermissionButton("com.android.permissioncontroller:id/permission_allow_foreground_only_button");
+        assertEquals("\"granted\"", waitForJavascript(webView, "window.__camera", "\"granted\"", 5_000));
+        evaluateJavascript(webView, "window.__capture='pending'; (async () => {"
+            + "const plugin=Capacitor.Plugins.EdgeChatCall, callId='capture-test';"
+            + "const camera=facingMode=>({facingMode:{exact:facingMode}});"
+            + "const local=await navigator.mediaDevices.getUserMedia({audio:true,video:camera('user')});"
+            + "try { await plugin.start({callId,video:true,title:'Capture test'});"
+            + "const front=local.getVideoTracks()[0], first=front.getSettings().deviceId; front.stop();"
+            + "const rear=await navigator.mediaDevices.getUserMedia({video:camera('environment')});"
+            + "const track=rear.getVideoTracks()[0];"
+            + "const ok=track.readyState==='live' && track.getSettings().deviceId!==first"
+            + " && local.getAudioTracks()[0].readyState==='live';"
+            + "track.stop(); return ok ? 'switched' : 'failed';"
+            + "} finally {local.getTracks().forEach(t=>t.stop()); await plugin.stop({callId});}"
+            + "})().then(r=>window.__capture=r).catch(e=>window.__capture=e.name+':'+e.message)");
+        assertEquals("\"switched\"", waitForJavascript(webView, "window.__capture", "\"switched\"", 15_000));
     }
 
     private static void clickPermissionButton(String viewId) {

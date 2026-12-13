@@ -5,6 +5,7 @@ import router from './router.js';
 import store from './store.js';
 import {
   installCapacitorIntegration,
+  getStoredNativeServerOrigin,
   queueNativeRoomTarget
 } from './capacitor-platform.ts';
 import './styles/base.css';
@@ -82,6 +83,9 @@ initializeI18n().finally(() => {
   }
   void installCapacitorIntegration({
     async onOpenRoom(target) {
+      await store.initialize();
+      if (target.serverOrigin !== getStoredNativeServerOrigin() ||
+          Number(store.session?.userId) !== target.recipientId) return;
       await router.push('/');
       queueNativeRoomTarget(target);
     }

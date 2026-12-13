@@ -3,7 +3,10 @@ import { cameraSize, openCamera, type CameraFacing, type GetCamera } from './cam
 
 interface CallSession {
   callId: string; roomId: number; callerId: number; calleeId: number; name: string;
-  mode: CallMode; media: CallMedia; callerClient?: string; calleeClient?: string;
+  mode: CallMode; media: CallMedia; callerClient?: string; calleeClient?: string; expiresAt?: number;
+}
+export interface CallNotificationAction {
+  callId: string; media: CallMedia; expiresAt: number; action: 'answer' | 'decline' | 'open';
 }
 interface CallEvent extends CallSession {
   type: string; revision: number; expiresAt: number; reason?: string;
@@ -23,12 +26,13 @@ interface CallApi {
 }
 interface CallClientOptions {
   api: CallApi; userId: number; onChange(state: CallSnapshot): void; onError(error: Error): void;
+  prepareMedia?: (media: CallMedia) => Promise<void>;
   getMedia?: (media: CallMedia) => Promise<MediaStream>; createPeer?: (config: RTCConfiguration) => RTCPeerConnection;
   getCamera?: GetCamera; getCameras?: () => Promise<MediaDeviceInfo[]>;
   createAudio?: () => HTMLAudioElement; clientId?: string;
 }
 
-export function createVoiceCallClient({ api, userId, onChange, onError,
+export function createVoiceCallClient({ api, userId, onChange, onError, prepareMedia,
   getMedia = media => navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true },
     video: media === 'video' ? { facingMode: 'user', ...cameraSize } : false
@@ -130,14 +134,30 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     onError(error);
     await hangup();
   }
+  function watchCamera(track: MediaStreamTrack, epoch: number) {
+    // Android can revoke an active lens when the screen locks or another app takes it.
+    const ended = () => {
+      if (epoch !== generation || stream?.getVideoTracks()[0] !== track) return;
+      cameraEnabled = false;
+      change();
+    };
+    if (track.readyState === 'ended') ended();
+    else track.addEventListener?.('ended', ended, { once: true });
+  }
   async function acquireMedia(epoch, kind: CallMedia) {
+    if (prepareMedia) {
+      await prepareMedia(kind);
+      if (epoch !== generation) return false;
+    }
     const media = await getMedia(kind);
     // 用户可在授权弹窗仍打开时取消，迟到的媒体流不能留在后台采集。
     if (epoch !== generation) { media.getTracks().forEach(track => { track.stop(); }); return false; }
     stream = media;
     cameraEnabled = kind === 'video';
     if (cameraEnabled) {
-      cameraFacing = media.getVideoTracks()[0]?.getSettings?.().facingMode === 'environment' ? 'environment' : 'user';
+      const track = media.getVideoTracks()[0];
+      cameraFacing = track?.getSettings?.().facingMode === 'environment' ? 'environment' : 'user';
+      if (track) watchCamera(track, epoch);
       void detectCameras(epoch);
     }
     return true;
@@ -152,8 +172,12 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       // Permission to capture can be available even when the device list is hidden.
     }
   }
-  function startTimers() {
+  // A resumed WebView can lose its signaling socket between HTTP success and negotiation.
+  function waitForNegotiation() {
     clearTimeout(ringTimer);
+    ringTimer = setTimeout(() => { void fail(new Error('call.connectionFailed')); }, 12_000);
+  }
+  function startTimers() {
     if (phase === 'calling') ringTimer = setTimeout(() => { void fail(new Error('call.noAnswer')); }, CALL_RING_MS);
     heartbeat = setInterval(() => { void action('heartbeat').catch(fail); }, 25_000);
     clock = setInterval(change, 1000);
@@ -187,6 +211,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       if ((mode === 'relay' || call.mode === 'relay') && !turnAvailable) throw new Error('call.turnUnavailable');
       const media = call.media;
       if (!await acquireMedia(epoch, media)) return;
+      waitForNegotiation();
       phase = 'connecting'; change();
       await action('accept', { mode, media });
       if (epoch === generation) startTimers();
@@ -196,7 +221,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (!call || !['connecting', 'connected'].includes(phase) || call.mode === mode) return;
     if (mode === 'relay' && !turnAvailable) { onError(new Error('call.turnUnavailable')); return; }
     clearTimeout(fallbackTimer);
-    await action('restart', { mode }).catch(fail);
+    waitForNegotiation();
+    const epoch = generation;
+    try { await action('restart', { mode }); }
+    catch (error) { if (epoch === generation) await fail(error); }
   }
   function connectionTimeout() {
     clearTimeout(fallbackTimer);
@@ -319,13 +347,23 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     });
     return eventQueue;
   }
-  async function recoverInvite(roomId: number) {
-    if (call) return;
-    const request = ++recovery;
+  async function recoverInvite(roomId: number, notification?: CallNotificationAction, mode: CallMode = 'auto') {
+    // A notification action authorizes exactly one invite, including its media type.
+    const matches = (session: CallSession) => !!notification && session.roomId === roomId && session.calleeId === userId
+      && session.callId === notification.callId && session.media === notification.media
+      && session.expiresAt === notification.expiresAt && session.expiresAt > Date.now();
+    if (call && (!notification || phase !== 'incoming' || !matches(call))) return;
+    // A passive room/inbox refresh must not invalidate a pending notification answer.
+    const request = notification ? ++recovery : recovery;
     const epoch = generation;
     try {
       const { invite } = await api.callPending(roomId);
-      if (invite && request === recovery && epoch === generation) await receive(invite);
+      if (!invite || invite.type !== 'call_invite' || invite.roomId !== roomId) return;
+      if (notification && !matches(invite)) return;
+      if (!call && request === recovery && epoch === generation) await receive(invite);
+      if (!notification || !call || phase !== 'incoming' || !matches(call)) return;
+      if (notification.action === 'answer') await accept(mode);
+      if (notification.action === 'decline') await hangup();
     } catch {
       // The live inbox can still deliver an invitation when the recovery request is unavailable.
     }
@@ -359,14 +397,33 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         local.removeTrack(previous);
         previous.stop();
         cameraFacing = facing;
+        watchCamera(track, epoch);
       } finally {
         if (pendingCamera === track) pendingCamera = null;
         if (epoch !== generation || !local.getVideoTracks().includes(track)) track.stop();
       }
     }
     const switching = target !== cameraFacing;
-    const alternateId = cameraIds[target] ?? (previousId && cameraDevices.find(device => device.deviceId !== previousId)?.deviceId);
-    const acquire = () => openCamera(capture, target, alternateId, switching ? previousId : undefined);
+    async function acquire() {
+      if (!switching) return openCamera(capture, target, previousId);
+      // Several IDs may belong to the same side. Try the last known match first.
+      const ids = new Set([cameraIds[target], ...cameraDevices.map(device => device.deviceId)]);
+      ids.delete(previousId);
+      try {
+        return await openCamera(capture, target, undefined, previousId);
+      } catch (error) {
+        for (const id of ids) {
+          if (!id) continue;
+          if (!['NotFoundError', 'OverconstrainedError'].includes(error.name)) break;
+          try {
+            const candidate = await openCamera(capture, target, id);
+            if (!previousId || candidate.getSettings?.().deviceId !== previousId) return candidate;
+            candidate.stop();
+          } catch (nextError) { error = nextError; }
+        }
+        throw error;
+      }
+    }
     switchingCamera = true;
     change();
     try {

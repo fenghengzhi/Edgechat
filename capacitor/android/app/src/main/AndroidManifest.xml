@@ -25,6 +25,21 @@
 
         </activity>
 
+        <service
+            android:name=".nativebridge.ActiveCallService"
+            android:foregroundServiceType="microphone|camera"
+            android:stopWithTask="true"
+            android:exported="false" />
+        <service
+            android:name=".nativebridge.InboxService"
+            android:foregroundServiceType="remoteMessaging"
+            android:stopWithTask="false"
+            android:exported="false" />
+        <service android:name=".nativebridge.OfflinePushService" android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -39,6 +54,16 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Capacitor 的 WebView 同时检查这项普通权限；缺失时即使录音已授权也会拒绝音频流。 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />

@@ -236,6 +236,38 @@ test("Service Worker 未激活或注册查询失败时使用原有通知", async
 	assert.deepEqual(swShown[0].options.data, { roomKind: "dm", roomId: 8 });
 });
 
+test("Android 私信预览、头像及静音偏好按站点和用户隔离", async () => {
+	const storage = createStorage();
+	const shown = [];
+	const changes = [];
+	const nativeNotifications = {
+		origin: "https://a.example",
+		async checkPermission() { return "granted"; },
+		async requestPermission() { return "granted"; },
+		async configure(...args) { changes.push(args); return true; },
+		async showNotification(payload) { shown.push(payload); },
+	};
+	const options = { storage, nativeNotifications, userId: 7, browserWindow: {} };
+	const settings = useBrowserNotifications(options);
+	await settings.toggleNotifications();
+	const room = { id: 6, kind: "dm" };
+	const event = {
+		room, messageId: 22, contentPreview: "**晚安**",
+		sender: { kind: "local", displayName: "小雨", avatarUrl: "/files/avatar.png" },
+	};
+	assert.equal(settings.notifyRoom(event), true);
+	assert.deepEqual(shown[0], { title: "小雨", body: "晚安", roomKind: "dm", roomId: 6,
+		tag: "edgechat:dm:6", messageId: 22, avatarUrl: "/files/avatar.png" });
+	settings.toggleRoomMuted(room);
+	assert.deepEqual(changes.at(-1), [7, true, ["dm:6"]]);
+	assert.equal(settings.notifyRoom(event), false);
+	assert.equal(useBrowserNotifications({ ...options, userId: 8 }).notificationsEnabled.value, false);
+	const other = { ...nativeNotifications, origin: "https://b.example" };
+	assert.equal(useBrowserNotifications({ ...options, nativeNotifications: other }).notificationsEnabled.value, false);
+	await settings.toggleNotifications();
+	assert.deepEqual(changes.at(-1), [7, false, ["dm:6"]]);
+});
+
 test("Capacitor 通知复用会话偏好并交给原生插件展示", async () => {
 	const shown = [];
 	const nativeNotifications = {

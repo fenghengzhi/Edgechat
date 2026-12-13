@@ -30,6 +30,7 @@ function startup({ token = '', native = false, origin = '', documentSession = fa
     getStoredToken: () => token,
     setStoredToken: (value) => { token = value; },
     clearStoredToken: () => { token = ''; },
+    clearNativeInbox: () => { calls.inboxCleared = true; },
     getStoredNativeServerOrigin: () => origin,
     setStoredNativeServerOrigin: (value) => { origin = value; return value; },
     restoreStoredNativeServerOrigin: (value) => { origin = value; },
@@ -131,6 +132,18 @@ test('invalid or timed out sessions keep protected routes closed while metadata 
   assert.equal(store.ready, true);
   assert.equal(store.session, null);
   assert.equal(storedToken(), '');
+});
+
+test('Android keeps background delivery through a temporary outage and detaches on revoked credentials', async () => {
+  for (const status of [0, 503, 401, 403]) {
+    const error = Object.assign(new Error('session unavailable'), { status });
+    const h = startup({ native: true, origin: 'https://chat.example', token: 'current', session: Promise.reject(error) });
+    await h.store.initialize();
+    assert.equal(h.store.session, null);
+    const revoked = status === 401 || status === 403;
+    assert.equal(Boolean(h.calls.inboxCleared), revoked);
+    assert.equal(h.storedToken(), revoked ? '' : 'current');
+  }
 });
 
 test('gateway startup drops stale bearer credentials before restoring the document cookie session', async () => {

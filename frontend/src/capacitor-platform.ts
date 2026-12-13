@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from "@capacitor/core";
+import { getStoredToken } from "./auth-storage.js";
 
 type NotificationPermissionState = "granted" | "denied" | "prompt";
 
@@ -12,6 +13,20 @@ type NativeFileResult = {
 export type NativeRoomTarget = {
 	kind: string;
 	id: number;
+	recipientId?: number;
+	serverOrigin?: string;
+	callId?: string;
+	media?: "audio" | "video";
+	action?: "answer" | "decline" | "open";
+	expiresAt?: number;
+};
+
+type IncomingCall = {
+	callId: string;
+	roomId: number;
+	media: "audio" | "video";
+	name: string;
+	expiresAt: number;
 };
 
 type NativeNotification = {
@@ -20,14 +35,32 @@ type NativeNotification = {
 	tag: string;
 	roomKind?: string;
 	roomId?: number;
+	messageId?: number;
+	avatarUrl?: string;
 };
 
 interface EdgeChatNativePlugin {
+	configureInbox(options: {
+		enabled: boolean;
+		userId?: number;
+		origin?: string;
+		token?: string;
+		mutedRooms?: string[];
+	}): Promise<{ active: boolean }>;
+	setChatOpen(options: { open: boolean }): Promise<void>;
+	offlinePush(options: { enabled?: boolean }): Promise<{
+		available: boolean;
+		requested: boolean;
+		registered: boolean;
+	}>;
+	showIncomingCall(options: IncomingCall): Promise<void>;
+	dismissCall(options: { callId: string }): Promise<void>;
 	requestMicrophonePermission(): Promise<{
 		state: "granted" | "denied" | "prompt" | "prompt-with-rationale";
 	}>;
 	openAppSettings(): Promise<void>;
 	pickFile(options: { accept: string }): Promise<NativeFileResult>;
+	saveFile(options: { origin: string; path: string; token: string; name: string }): Promise<{ cancelled?: boolean }>;
 	checkNotificationPermission(): Promise<{
 		state: NotificationPermissionState;
 	}>;
@@ -72,6 +105,28 @@ export function consumeNativeRoomTarget() {
 	const target = pendingNativeRoomTarget;
 	pendingNativeRoomTarget = null;
 	return target;
+}
+
+export function setNativeChatOpen(open: boolean) {
+	if (isCapacitorAndroid) void EdgeChatNative.setChatOpen({ open }).catch(() => {});
+}
+
+export function showNativeCall(call: IncomingCall) {
+	return EdgeChatNative.showIncomingCall(call);
+}
+
+export function dismissNativeCall(callId: string) {
+	return EdgeChatNative.dismissCall({ callId });
+}
+
+export function nativeOfflinePush(enabled?: boolean) {
+	return EdgeChatNative.offlinePush({ enabled });
+}
+
+export function clearNativeInbox() {
+	if (!isCapacitorAndroid) return;
+	pendingNativeRoomTarget = null;
+	void EdgeChatNative.configureInbox({ enabled: false }).catch(() => {});
 }
 
 export function resolveConfiguredServerOrigin(configuredOrigin: string) {
@@ -159,6 +214,16 @@ export function getNativeNotificationBridge() {
 	}
 
 	return {
+		origin: getStoredNativeServerOrigin(),
+		async configure(userId: number, enabled: boolean, mutedRooms: string[]) {
+			const origin = getStoredNativeServerOrigin();
+			const token = getStoredToken();
+			if (enabled && (!token || !origin || !userId)) return false;
+			const result = await EdgeChatNative.configureInbox(
+				enabled ? { enabled, userId, origin, token, mutedRooms } : { enabled },
+			);
+			return result.active;
+		},
 		async checkPermission() {
 			return (await EdgeChatNative.checkNotificationPermission()).state;
 		},
@@ -193,6 +258,22 @@ export async function installCapacitorIntegration(options: {
 		}
 
 		event.preventDefault();
+		// A file link carries the WebView session. Hand only the filename to
+		// the system picker and authenticate the download inside this app.
+		if (anchor.origin === getStoredNativeServerOrigin() && anchor.pathname.startsWith("/files/")) {
+			let name = anchor.download || "attachment";
+			if (!anchor.download) {
+				try { name = decodeURIComponent(anchor.pathname.slice(7)).split("/").pop() || name; }
+				catch { /* Use the fallback name for a malformed percent escape. */ }
+			}
+			void EdgeChatNative.saveFile({
+				origin: anchor.origin, path: anchor.pathname, token: getStoredToken(), name,
+			}).catch(async () => {
+				const { t } = await import("./i18n.js");
+				window.alert(t("attachments.saveFailed"));
+			});
+			return;
+		}
 		void EdgeChatNative.openExternal({ url: anchor.href });
 	});
 }

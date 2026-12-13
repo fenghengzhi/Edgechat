@@ -25,7 +25,9 @@ async function request(path, options = {}) {
 
   const response = await fetch(resolveServerUrl(`${apiPrefix}${path}`), {
     ...options,
-    headers: buildHeaders(options.headers),
+    // The public site probe may point at a new server while the previous
+    // Android session is still retained for offline notifications.
+    headers: isCapacitorAndroid && path === '/site' ? {} : buildHeaders(options.headers),
     body:
       options.body instanceof FormData || typeof options.body === 'string'
         ? options.body
@@ -282,6 +284,7 @@ export default {
     const url = new URL(`${apiPrefix}/inbox/ws`, getEdgeChatServerOrigin());
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('token', token || '');
+    if (isCapacitorAndroid) url.searchParams.set('recover', '1');
     return url.toString();
   },
   getFileUrl(keyOrUrl) {

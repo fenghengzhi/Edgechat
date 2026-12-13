@@ -8,6 +8,7 @@ import { generateCallIceServers } from '../worker/src/calls/turn.ts';
 import { callExpired, nextCallState } from '../worker/src/calls/state.ts';
 import { handleCallLease } from '../worker/src/calls/lease.ts';
 import { createVoiceCallClient } from '../frontend/src/calls/client.ts';
+import { isCurrentCallTarget, requestCallPermissions } from '../frontend/src/android-calls.ts';
 import { CALL_RING_MS, CALL_MAX_MS } from '../shared/voice-call.ts';
 import { VoiceCall } from '../worker/src/do/VoiceCall.ts';
 import { createVerifiedPrincipalHeaders } from '../worker/src/verified-identity.js';
@@ -147,6 +148,112 @@ function clientHarness(options = {}) {
 }
 const room = { id: 4, kind: 'dm', name: 'Bob', otherUser: { id: 2 } };
 
+test('Android only asks for capture permissions required for the chosen call', async () => {
+  const requests = [];
+  const states = { microphone: 'prompt', camera: 'denied' };
+  const plugin = {
+    async checkPermissions() { return states; },
+    async requestPermissions({ permissions }) {
+      requests.push(permissions);
+      states.microphone = 'granted';
+      return states;
+    }
+  };
+  await requestCallPermissions('audio', plugin);
+  await requestCallPermissions('audio', plugin);
+  await assert.rejects(requestCallPermissions('video', plugin), { name: 'NotAllowedError' });
+  assert.deepEqual(requests, [['microphone'], ['camera']]);
+});
+
+test('Android notification actions are bound to the active app server, account and unexpired invite', async t => {
+  const origin = 'https://chat.example.com';
+  const expiresAt = Date.now() + CALL_RING_MS;
+  const target = { kind: 'dm', id: 4, serverOrigin: origin, recipientId: 2, callId, action: 'answer', media: 'video', expiresAt };
+  assert.equal(isCurrentCallTarget(target, 2, origin), true);
+  assert.equal(isCurrentCallTarget(target, 3, origin), false);
+  assert.equal(isCurrentCallTarget(target, 2, 'https://other.example.com'), false);
+  assert.equal(isCurrentCallTarget({ ...target, expiresAt: Date.now() }, 2, origin), false);
+
+  const invite = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'video', mode: 'auto', expiresAt };
+  const requested = [];
+  const h = clientHarness({ userId: 2, clientId: calleeClient, getMedia: async media => {
+    requested.push(media);
+    return mediaStream(mediaTrack('audio'), mediaTrack('video', 'user'));
+  } });
+  t.after(h.client.reset);
+  for (const patch of [{ roomId: 99 }, { calleeId: 3 }, { media: 'audio' }, { callId: callerClient }, { expiresAt: expiresAt - 1 }]) {
+    h.api.callPending = async () => ({ invite: { ...invite, ...patch } });
+    await h.client.recoverInvite(4, target);
+  }
+  assert.equal(h.states.length, 0);
+  h.api.callPending = async () => ({ invite });
+  await h.client.recoverInvite(4, { ...target, action: 'open' });
+  assert.equal(h.states.at(-1).phase, 'incoming');
+  assert.deepEqual(requested, []);
+  await h.client.recoverInvite(4, target);
+  await h.client.recoverInvite(4, target);
+  assert.deepEqual(requested, ['video']);
+  assert.deepEqual(h.actions.map(action => action.type), ['accept']);
+});
+
+test('declining on cold start does not access the microphone', async t => {
+  const prepareMedia = t.mock.fn();
+  const h = clientHarness({ userId: 2, clientId: calleeClient, prepareMedia });
+  t.after(h.client.reset);
+  const invite = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'audio', expiresAt: Date.now() + CALL_RING_MS };
+  h.api.callPending = async () => ({ invite });
+  await h.client.recoverInvite(4, { ...invite, action: 'decline' });
+  assert.equal(prepareMedia.mock.callCount(), 0);
+  assert.equal(h.states.at(-1).phase, 'idle');
+  assert.deepEqual(h.actions.map(action => action.type), ['reject']);
+});
+
+test('Android notification answer survives the reconnect snapshot racing with it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const h = clientHarness({ userId: 2, clientId: calleeClient });
+  t.after(h.client.reset);
+  const invite = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'audio', expiresAt: Date.now() + CALL_RING_MS };
+  const answer = Promise.withResolvers();
+  h.api.callPending = () => answer.promise;
+  const action = h.client.recoverInvite(4, { ...invite, action: 'answer' });
+  const refresh = h.client.recoverInvite(4);
+  answer.resolve({ invite });
+  await Promise.all([action, refresh]);
+  await h.client.receive({ ...invite, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
+  h.peers[0].connectionState = 'connected';
+  h.peers[0].onconnectionstatechange();
+  t.mock.timers.tick(12_001);
+  assert.equal(h.states.at(-1).phase, 'connected');
+  assert.deepEqual(h.actions.map(action => action.type), ['accept']);
+});
+
+test('accept without a signaling response times out and releases the microphone', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const h = clientHarness({ userId: 2, clientId: calleeClient });
+  t.after(h.client.reset);
+  await h.client.receive({ type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'audio', expiresAt: Date.now() + CALL_RING_MS });
+  await h.client.accept('auto');
+  t.mock.timers.tick(12_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.states.at(-1).phase, 'idle');
+  assert.equal(h.track.stopped, true);
+  assert.deepEqual(h.actions.map(action => action.type), ['accept', 'hangup']);
+  assert.equal(h.errors.at(-1).message, 'call.connectionFailed');
+});
+
+test('cancel during Android permission prompt prevents any later media access', async t => {
+  const permission = Promise.withResolvers();
+  const getMedia = t.mock.fn();
+  const h = clientHarness({ prepareMedia: () => permission.promise, getMedia });
+  const started = h.client.start(room, 'auto');
+  await new Promise(resolve => setImmediate(resolve));
+  await h.client.hangup();
+  permission.resolve();
+  await started;
+  assert.equal(getMedia.mock.callCount(), 0);
+  assert.equal(h.actions.length, 0);
+});
+
 test('browser client starts with STUN only, negotiates audio, switches relay and releases microphone', async () => {
   const h = clientHarness();
   try {
@@ -227,9 +334,9 @@ test('recovering a ringing video call asks for media only on acceptance and rele
 });
 
 function mediaTrack(kind, facingMode) {
-  return { kind, enabled: true, readyState: 'live',
+  return Object.assign(new EventTarget(), { kind, enabled: true, readyState: 'live',
     getSettings: () => ({ deviceId: facingMode, facingMode }),
-    stop() { this.readyState = 'ended'; } };
+    stop() { this.readyState = 'ended'; } });
 }
 function mediaStream(...initialTracks) {
   const tracks = new Set(initialTracks);
@@ -285,6 +392,25 @@ test('front and rear switching updates the peer and preview, preserving the mute
   assert.deepEqual(h.actions, originalActions);
   assert.equal(h.peers.length, 1);
   assert.deepEqual(h.errors, []);
+});
+
+test('camera revoked by the OS can be reopened on either side without losing audio', async context => {
+  const h = await connectedVideoCall(context, c => mediaStream(mediaTrack('video', c.deviceId?.exact ?? c.facingMode.exact)));
+  const revoke = track => { track.readyState = 'ended'; track.dispatchEvent(new Event('ended')); };
+  revoke(h.front);
+  assert.equal(h.state().cameraEnabled, false);
+  await h.client.toggleCamera();
+  assert.equal(h.state().cameraEnabled, true);
+  const old = h.videoSender.track;
+  await h.client.switchCamera();
+  old.dispatchEvent(new Event('ended'));
+  assert.equal(h.state().cameraEnabled, true);
+  revoke(h.videoSender.track);
+  assert.equal(h.state().cameraEnabled, false);
+  await h.client.toggleCamera();
+  assert.equal(h.state().cameraFacing, 'environment');
+  assert.equal(h.videoSender.track.readyState, 'live');
+  assert.equal(h.mic.readyState, 'live');
 });
 
 test('one reported camera offers no switch and never requests another camera', async context => {
@@ -349,6 +475,21 @@ test('a browser ignoring facingMode can switch by camera ID and releases the wro
   await h.client.switchCamera();
   assert.deepEqual(h.requests.map(c => c.deviceId?.exact ?? c.facingMode.exact), ['environment', 'environment']);
   assert.equal(ignored.readyState, 'ended');
+  assert.equal(h.videoSender.track, rear);
+  assert.equal(h.state().cameraFacing, 'environment');
+});
+
+test('camera ID fallback skips a second front lens to reach the rear lens', async context => {
+  const sibling = mediaTrack('video', 'user');
+  sibling.getSettings = () => ({ deviceId: 'selfie-wide', facingMode: 'user' });
+  const rear = mediaTrack('video', 'environment');
+  const h = await connectedVideoCall(context, c => {
+    if (c.facingMode) throw new DOMException('unsupported', 'OverconstrainedError');
+    return mediaStream(c.deviceId.exact === 'selfie-wide' ? sibling : rear);
+  }, ['user', 'selfie-wide', 'environment']);
+  await h.client.switchCamera();
+  assert.deepEqual(h.requests.map(c => c.deviceId?.exact), [undefined, 'selfie-wide', 'environment']);
+  assert.equal(sibling.readyState, 'ended');
   assert.equal(h.videoSender.track, rear);
   assert.equal(h.state().cameraFacing, 'environment');
 });
@@ -453,6 +594,9 @@ test('failed P2P starts one automatic relay renegotiation', async context => {
     context.mock.timers.tick(12_000);
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
     assert.ok(h.actions.some(action => action.type === 'restart' && action.mode === 'relay'));
+    context.mock.timers.tick(12_000);
+    assert.equal(h.states.at(-1).phase, 'idle');
+    assert.equal(h.track.stopped, true);
   } finally { h.client.reset(); }
 });
 

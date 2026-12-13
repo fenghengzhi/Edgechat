@@ -212,9 +212,9 @@ Docker の説明は [DOCKER.md](DOCKER.md) を参照してください。
 
 <br />
 
-`capacitor/` クライアントは APK に Vue Web UI を内蔵し、少量の Kotlin コードでシステムのファイル選択、通知、マイク権限、通知からの会話移動、外部リンクに接続します。パッケージ名は `com.aozorae.edgechat.web` で、初回ログイン時に自分の EdgeChat HTTPS サービスアドレスを入力します。特定のデプロイには紐付きません。
+APK は Vue フロントエンドを内蔵し、パッケージ名は `com.aozorae.edgechat.web` です。1 対 1 の音声・ビデオ通話、前後カメラの切り替え、APK の送受信に対応します。自動モードでは直接接続を試し、失敗した場合は設定済みの TURN を使用します。
 
-- インストールパッケージ：[GitHub Releases](https://github.com/aozorae/Edgechat/releases) から `edgechat-*.apk` をダウンロードし、`SHA256SUMS.txt` を確認。
+- このフォークの [Android CI](https://github.com/fenghengzhi/Edgechat/actions/workflows/capacitor-android-ci.yml) の成功した実行から `edgechat-capacitor-debug` をダウンロードして展開します。内蔵画面の更新には新しい APK をインストールしてください。
 - 初回利用：自分の EdgeChat HTTPS サービスアドレス、アカウント、パスワードを入力。
 - ローカルビルド：JDK 21 と Android SDK 36 を準備し、`npm run build:capacitor` を実行。
 - Debug APK：`capacitor/android/app/build/outputs/apk/debug/app-debug.apk`。
@@ -222,7 +222,7 @@ Docker の説明は [DOCKER.md](DOCKER.md) を参照してください。
 - リリース：`android-v*` タグをプッシュするか `Android Release` を手動実行し、4 つの `ANDROID_KEYSTORE_*` Secrets で署名済み APK/AAB をビルド。
 - サービス切り替え：ログアウト後にアドレスを変更できます。インスタンス切り替え時には旧インスタンスのトークンを自動消去します。
 
-現在、Room オフラインデータベース、WorkManager Outbox、FCM は含まれていません。アプリが停止してメッセージを受信できない場合、バックグラウンドでの即時通知は保証されません。
+設定でメッセージと着信の通知を有効にすると、常駐通知を表示してバックグラウンド接続を維持します。プロセス終了後も暗号化された個別メッセージと着信の通知を受け取るには、任意で [ntfy](https://ntfy.sh/) をインストールし、既定の `ntfy.sh` で UnifiedPush を有効にしてから EdgeChat でオフライン通知を有効にします。サーバー側の Web Push 設定が必要です。強制停止や省電力設定により届かない場合があります。
 
 旧 Jetpack Compose クライアントの開発は終了しました。サーバーは引き続き `/api/v1` を提供します。
 

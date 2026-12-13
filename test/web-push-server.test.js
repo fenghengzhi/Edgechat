@@ -95,6 +95,32 @@ test('authenticated push registration encrypts device keys, enforces ownership, 
   assert.equal(f.database.exec('SELECT COUNT(*) FROM web_push_subscriptions')[0].values[0][0], 1);
 });
 
+test('Android UnifiedPush accepts only ntfy distributor topics and encrypts messages and calls', async t => {
+  const f = fixture(t);
+  const [sender, recipient] = f.sessions;
+  const device = browser('android');
+  const topic = 'https://ntfy.sh/upA1234567890b?up=1';
+  for (const endpoint of ['https://ntfy.sh/random?up=1', 'https://ntfy.sh/upA1234567890b',
+    topic + '&email=other', topic.replace('ntfy.sh', 'ntfy.sh.invalid'), topic.replace('https:', 'http:')]) {
+    assert.equal((await f.subscribe(recipient, device, { endpoint })).status, 400);
+  }
+  assert.equal((await f.subscribe(recipient, device, { endpoint: topic })).status, 200);
+  const received = [];
+  const send = (url, init) => {
+    assert.equal(url, topic);
+    assert.equal(init.redirect, 'manual');
+    received.push(decrypt(device, init.body));
+    return new Response(null, { status: 200 });
+  };
+  await notifyDmDevices(f.env, sender.userId, message, send);
+  await notifyDmDevices(f.env, sender.userId, { type: 'call', roomId: 10, media: 'video',
+    callId: 'incoming', expiresAt: Date.now() + 30_000 }, send);
+  assert.equal(received.length, 2);
+  assert.equal(received[0].preview, '发布 说明');
+  assert.equal(received[1].recipientId, recipient.userId);
+  assert.equal(received[1].media, 'video');
+});
+
 test('only valid provider endpoints, P-256 keys and at most eight devices can register', async t => {
   const f = fixture(t);
   const user = f.sessions[0];

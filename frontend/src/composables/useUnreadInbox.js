@@ -10,11 +10,33 @@ export function useUnreadInbox({
 	openInboxConnection = connectInboxSocket,
 	notifyInApp = () => {},
 	notifySystem = () => {},
-		onCallEvent = () => {},
+	onCallEvent = () => {},
+	onPendingCall = () => {},
+	onInboxOpen = () => {},
 	isPageActive = () =>
 		globalThis.document?.visibilityState === "visible" &&
 		globalThis.document.hasFocus(),
 }) {
+	const inboxWaiters = new Set();
+
+	function finishInboxWaits(ready) {
+		for (const finish of inboxWaiters) finish(ready);
+	}
+
+	// A notification can launch the app before its signaling socket has opened.
+	function waitForInbox() {
+		if (inboxSession.isOpenFor("inbox")) return Promise.resolve(true);
+		return new Promise((resolve) => {
+			const finish = (ready) => {
+				clearTimeout(timer);
+				inboxWaiters.delete(finish);
+				resolve(ready);
+			};
+			const timer = setTimeout(() => finish(false), 10000);
+			inboxWaiters.add(finish);
+		});
+	}
+
 	function isActiveRoom(room) {
 		return (
 			activeRoom.value &&
@@ -24,10 +46,18 @@ export function useUnreadInbox({
 	}
 
 	const inboxSession = createRealtimeSession({
+		onStatus({ status }) {
+			onInboxOpen(status === "open");
+			if (status === "open") finishInboxWaits(true);
+		},
 		openConnection(_params, handlers) {
 			return openInboxConnection(handlers);
 		},
 		onMessage(payload) {
+			if (payload.type === "ready" && Number.isSafeInteger(payload.pendingRoomId) && payload.pendingRoomId > 0) {
+				onPendingCall(payload.pendingRoomId);
+				return;
+			}
           if (payload.type === 'authorization_changed') {
             globalThis.window?.dispatchEvent(new Event('authorization-changed'));
             return;
@@ -72,6 +102,10 @@ export function useUnreadInbox({
 
 	return {
 		connectUnreadInbox,
-		disconnectUnreadInbox: inboxSession.disconnect,
+		disconnectUnreadInbox() {
+			finishInboxWaits(false);
+			inboxSession.disconnect();
+		},
+		waitForInbox,
 	};
 }

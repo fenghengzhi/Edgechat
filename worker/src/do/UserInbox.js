@@ -2,6 +2,14 @@ import { isVerifiedInternalRequest, parseVerifiedUserId } from '../verified-iden
 import { durableObjectHealth } from '../maintenance/do-health.ts';
 import { handleCallLease } from '../calls/lease.ts';
 import { validateSession } from '../session.js';
+import { createMessageMarkdownParser, markdownToPlainText } from '../../../shared/message-markdown.ts';
+
+let previewMarkdown;
+
+function nativeMessage(payload) {
+  previewMarkdown ??= createMessageMarkdownParser();
+  return JSON.stringify({ ...payload, contentPreview: markdownToPlainText(previewMarkdown, payload.contentPreview) });
+}
 
 async function checkSession(env, token) {
   try {
@@ -20,12 +28,14 @@ export class UserInbox {
     this.connections = new Set(state.getWebSockets());
   }
 
-  async broadcast(packet) {
+  async broadcast(payload) {
+    const packet = JSON.stringify(payload);
+    let preview;
     // 消息预览与通话信令都可能包含私密信息。多个标签页只在本次通知内共享校验。
     const validations = new Map();
     await Promise.all([...this.connections].map(async socket => {
       try {
-        const { token, userId } = socket.deserializeAttachment() ?? {};
+        const { token, userId, native } = socket.deserializeAttachment() ?? {};
         if (!validations.has(token)) {
           validations.set(token, checkSession(this.env, token));
         }
@@ -35,6 +45,15 @@ export class UserInbox {
           this.connections.delete(socket);
           socket.close(4401, 'session_invalid');
           return;
+        }
+        if (native) {
+          if (payload.type === 'room_message') {
+            preview ??= nativeMessage(payload);
+            socket.send(preview);
+            return;
+          }
+          // Android 后台只负责通知。SDP 和 ICE 由通话界面自己的连接处理。
+          if (!payload.type?.startsWith('call_') || payload.type === 'call_signal' || payload.calleeId !== userId) return;
         }
         socket.send(packet);
       } catch {
@@ -61,12 +80,18 @@ export class UserInbox {
         return new Response('Expected websocket', { status: 426 });
       }
 
+      const native = url.searchParams.get('native') === '1';
+      const recover = native || url.searchParams.get('recover') === '1';
+      const currentCall = recover ? await this.state.storage.get('callLease') : null;
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.state.acceptWebSocket(server);
-      server.serializeAttachment({ userId, token });
+      server.serializeAttachment({ userId, token, native });
       this.connections.add(server);
-      server.send(JSON.stringify({ protocolVersion: 1, type: 'ready' }));
+      // 只给重连客户端提示通话房间。是否仍在响铃及接听者身份由 /pending 再确认。
+      const ready = { protocolVersion: 1, type: 'ready' };
+      if (currentCall?.expiresAt > Date.now()) ready.pendingRoomId = currentCall.roomId;
+      server.send(JSON.stringify(ready));
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -76,7 +101,7 @@ export class UserInbox {
       }
 
       const payload = await request.json();
-      await this.broadcast(JSON.stringify(payload));
+      await this.broadcast(payload);
       return Response.json({ ok: true });
     }
 

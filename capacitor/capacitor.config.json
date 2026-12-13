@@ -2,6 +2,7 @@
   "appId": "com.aozorae.edgechat.web",
   "appName": "EdgeChat Web",
   "webDir": "../frontend/dist",
+  "loggingBehavior": "none",
   "android": {
     "allowMixedContent": false,
     "backgroundColor": "#ffffff"

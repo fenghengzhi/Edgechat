@@ -4,9 +4,12 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { useRoute, useRouter } from 'vue-router';
 import {
   consumeNativeRoomTarget,
+  getStoredNativeServerOrigin,
   isCapacitorAndroid,
+  setNativeChatOpen,
   NATIVE_ROOM_OPEN_EVENT
 } from '../capacitor-platform.ts';
+import { isCurrentCallTarget } from '../android-calls.ts';
 import { isDemoMode } from '../runtime.js';
 import ConversationList from '../components/chat/ConversationList.vue';
 import InAppNotificationStack from '../components/chat/InAppNotificationStack.vue';
@@ -178,7 +181,8 @@ const {
   onRoomAccessRevoked: handleRoomAccessRevoked
 });
 
-const voiceCall = useVoiceCall({ userId: session.value?.userId, error,
+const voiceCall = useVoiceCall({ userId: session.value?.userId, error, notificationsEnabled,
+  waitForInbox: () => waitForInbox(),
   shouldRing: call => !isRoomMuted({ kind: 'dm', id: call.roomId }),
   notifyIncoming: call => notifyRoom({ type: 'call_invite', media: call.media, room: { kind: 'dm', id: call.roomId, name: call.name } })
 });
@@ -188,12 +192,14 @@ function recoverRoomCall(event) {
 }
 const callState = voiceCall.state;
 const callMode = voiceCall.mode;
-const { connectUnreadInbox, disconnectUnreadInbox } = useUnreadInbox({
+const { connectUnreadInbox, disconnectUnreadInbox, waitForInbox } = useUnreadInbox({
   activeRoom: inboxActiveRoom,
   markConversationRead,
   applyConversationActivity,
   notifyInApp: notifyInAppRoom,
   notifySystem: notifyRoom,
+  onInboxOpen: setNativeChatOpen,
+  onPendingCall: roomId => voiceCall.recoverInvite(roomId),
   onCallEvent: voiceCall.receive
 });
 
@@ -363,8 +369,10 @@ async function confirmPublicGroupJoin() {
 
 async function openRoomFromNotification(room) {
   try {
-    await openByIdentity(room);
-    await router.push('/');
+    await initialSidebar;
+    if (!nativeRoomNavigationReady) return;
+    if (!await openByIdentity(room)) await refreshAndOpen(room);
+    if (nativeRoomNavigationReady) await router.push('/');
   } catch (currentError) {
     error.value = currentError.message;
   }
@@ -380,10 +388,19 @@ function openSettings() { router.push('/settings'); }
 function openChat() { router.push('/'); }
 function openContacts() { router.push('/contacts'); }
 let nativeRoomNavigationReady = false;
-function openNativeRoom() {
-  if (!nativeRoomNavigationReady) return;
+let initialSidebar;
+async function openNativeRoom() {
+  // Android may deliver onNewIntent before the activity is visible on unlock.
+  if (!nativeRoomNavigationReady || (isCapacitorAndroid && document.hidden)) return;
   const target = consumeNativeRoomTarget();
-  if (target) void openRoomFromNotification(target);
+  if (!target) return;
+  if (isCapacitorAndroid && target.callId) {
+    // Handle native one-shot actions here. DOM events can only open a room.
+    if (!isCurrentCallTarget(target, session.value?.userId, getStoredNativeServerOrigin())) return;
+    await voiceCall.recoverInvite(target.id, target);
+    if (!nativeRoomNavigationReady || target.action === 'decline') return;
+  }
+  await openRoomFromNotification(target);
 }
 function closeMobileNavigation() { showMobileNavigation.value = false; }
 function navigateFromMobileDrawer(callback) {
@@ -495,11 +512,12 @@ onMounted(() => {
   startViewportSync();
   window.addEventListener('focus', syncNotificationPermission);
   window.addEventListener(NATIVE_ROOM_OPEN_EVENT, openNativeRoom);
-  void bootstrap().then(() => {
-    nativeRoomNavigationReady = true;
-    connectUnreadInbox();
-    openNativeRoom();
-  });
+  if (isCapacitorAndroid) document.addEventListener('visibilitychange', openNativeRoom);
+  // Calls need the signaling socket immediately. Only room navigation needs the sidebar.
+  initialSidebar = bootstrap();
+  nativeRoomNavigationReady = true;
+  connectUnreadInbox();
+  void openNativeRoom();
 });
 
 onBeforeUnmount(() => {
@@ -511,6 +529,7 @@ onBeforeUnmount(() => {
   nativeRoomNavigationReady = false;
   window.removeEventListener('focus', syncNotificationPermission);
   window.removeEventListener(NATIVE_ROOM_OPEN_EVENT, openNativeRoom);
+  if (isCapacitorAndroid) document.removeEventListener('visibilitychange', openNativeRoom);
   clearInAppNotifications();
   disconnectUnreadInbox();
   disconnectSocket();
@@ -704,7 +723,7 @@ watch(
     <!-- Right Main Chat Window -->
     <main v-if="!isContactsView" class="chat-main">
       <template v-if="activeRoom">
-        <header class="chat-header" :class="{ 'chat-header--dm': activeRoom.kind === 'dm' && !isCapacitorAndroid }">
+        <header class="chat-header" :class="{ 'chat-header--dm': activeRoom.kind === 'dm' }">
           <button
             type="button"
             class="chat-header__back"
@@ -735,7 +754,7 @@ watch(
             <span>{{ activeRoomSubtitle }}</span>
           </div>
           <div class="chat-header__actions">
-            <div v-if="activeRoom.kind === 'dm' && !isCapacitorAndroid" class="chat-call-controls">
+            <div v-if="activeRoom.kind === 'dm'" class="chat-call-controls">
               <button type="button" class="chat-header__button" :title="t('call.voice')" :aria-label="t('call.voice')" :disabled="Boolean(callState.call) || activeDmBlockedByMe" @click="voiceCall.start(activeRoom)"><Phone :size="19" aria-hidden="true" /></button>
               <button type="button" class="chat-header__button" :title="t('call.video')" :aria-label="t('call.video')" :disabled="Boolean(callState.call) || activeDmBlockedByMe" @click="voiceCall.start(activeRoom, 'video')"><Video :size="19" aria-hidden="true" /></button>
               <select class="chat-call-mode" :value="callMode" :aria-label="t('call.mode')" :title="t('call.mode')" :disabled="['permission', 'calling'].includes(callState.phase)" @change="voiceCall.changeMode($event.target.value)">

@@ -221,9 +221,9 @@ See [DOCKER.md](DOCKER.md) for Docker-related information.
 
 <br />
 
-The `capacitor/` client bundles the Vue Web UI in its APK and uses a small amount of Kotlin to integrate with the system file picker, notifications, microphone permissions, notification conversation navigation, and external links. Its package name is `com.aozorae.edgechat.web`. On first login, enter your own EdgeChat HTTPS service address; it is not tied to a fixed deployment.
+The APK bundles the Vue frontend and uses the package name `com.aozorae.edgechat.web`. It supports one-to-one audio and video calls, camera switching and APK attachments. Automatic mode tries a direct connection first and uses the configured TURN relay if needed.
 
-- Package: download `edgechat-*.apk` from [GitHub Releases](https://github.com/aozorae/Edgechat/releases) and verify `SHA256SUMS.txt`.
+- Download and extract `edgechat-capacitor-debug` from a successful [Android CI run in this fork](https://github.com/fenghengzhi/Edgechat/actions/workflows/capacitor-android-ci.yml). Install a new APK to update the bundled frontend.
 - First use: enter your EdgeChat HTTPS service address, account, and password.
 - Local build: prepare JDK 21 and Android SDK 36, then run `npm run build:capacitor`.
 - Debug APK: `capacitor/android/app/build/outputs/apk/debug/app-debug.apk`.
@@ -231,7 +231,7 @@ The `capacitor/` client bundles the Vue Web UI in its APK and uses a small amoun
 - Release: push an `android-v*` tag or manually run `Android Release`, using the four `ANDROID_KEYSTORE_*` Secrets to build a signed APK/AAB.
 - Service switching: you can change the address after signing out; switching instances automatically clears the old instance token.
 
-Room offline database, WorkManager Outbox, and FCM are not currently included; when the app stops receiving messages, background instant notifications are not guaranteed.
+Enable message and call alerts in Settings to maintain a background connection with a persistent notification. To receive encrypted private message and call alerts after Android reclaims the process, optionally install [ntfy](https://ntfy.sh/), enable UnifiedPush with the default server `ntfy.sh`, then enable offline alerts in EdgeChat. This requires Web Push on the server. Force stops and battery restrictions can prevent delivery.
 
 The legacy Jetpack Compose client has been retired. The server continues to provide `/api/v1`.
 

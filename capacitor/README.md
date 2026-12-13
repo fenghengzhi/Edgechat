@@ -2,7 +2,9 @@
 
 The EdgeChat Android app bundles the Web UI and uses the application ID `com.aozorae.edgechat.web`.
 
-The Vue UI remains the source of product behavior. A small Kotlin plugin provides Android file selection, local notifications, notification room opening, and external URL handling. The APK contains no fixed EdgeChat deployment: users enter their HTTPS server URL on the first sign-in screen.
+Enter your EdgeChat HTTPS server URL on the first sign-in screen. Vue handles chat, WebRTC negotiation and camera switching. Kotlin handles runtime permissions, the system file picker, active calls and notifications. Updating the server leaves the bundled UI unchanged until you install a new APK.
+
+Enable message and call notifications in Settings for a persistent connection to your EdgeChat server. For optional encrypted private message and call alerts after process eviction, configure Web Push on the server, install ntfy, enable UnifiedPush with its default server `ntfy.sh` and opt in from EdgeChat settings. Force stops and battery restrictions can prevent delivery.
 
 ## Build
 
