@@ -93,7 +93,7 @@ interface EdgeChatNativePlugin {
 }
 
 const NATIVE_SERVER_STORAGE_KEY = "edgechat.nativeServerOrigin";
-const MAX_NATIVE_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_NATIVE_FILE_BYTES = 50 * 1024 * 1024;
 const EdgeChatNative = registerPlugin<EdgeChatNativePlugin>("EdgeChatNative");
 
 export const isCapacitorAndroid =
@@ -224,7 +224,7 @@ export async function pickNativeFile(accept = "*/*") {
 	const response = await fetch(Capacitor.convertFileSrc(result.uri));
 	const blob = await response.blob();
 	if (blob.size > MAX_NATIVE_FILE_BYTES) {
-		throw new Error("file_too_large");
+		throw new Error(`文件大小不能超过 ${MAX_NATIVE_FILE_BYTES / 1048576}MB`);
 	}
 	return new File([blob], result.name, {
 		type: result.type || blob.type || "application/octet-stream",

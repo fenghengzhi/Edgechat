@@ -34,6 +34,7 @@ binding("r2_buckets", "FILES")["bucket_name"] = "web-chat-app-media"
 
 variables = config["vars"]
 variables["ADMIN_USERNAMES"] = "fenghengzhi"
+variables["MAX_FILE_SIZE"] = str(50 * 1024 * 1024)
 variables["SITE_ORIGINS"] = "https://edgechat.fenghengzhi.workers.dev,https://chat.fenghengzhi.com"
 variables["WEB_PUSH_SUBJECT"] = "https://chat.fenghengzhi.com"
 retention = os.getenv("MESSAGE_RETENTION_DAYS", "30")

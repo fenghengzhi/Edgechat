@@ -23,7 +23,8 @@ import com.getcapacitor.annotation.PermissionCallback
 private const val NOTIFICATION_PERMISSION_ALIAS = "notifications"
 private const val MICROPHONE_PERMISSION_ALIAS = "microphone"
 
-private const val MAX_FILE_BYTES = 20 * 1024 * 1024
+private const val MAX_FILE_MIB = 50
+private const val MAX_FILE_BYTES = MAX_FILE_MIB * 1024 * 1024
 
 @CapacitorPlugin(
     name = "EdgeChatNative",
@@ -62,7 +63,7 @@ class EdgeChatNativePlugin : Plugin() {
 
         val metadata = readFileMetadata(uri)
         if (metadata.size > MAX_FILE_BYTES) {
-            call.reject("文件不能超过 20 MB")
+            call.reject("文件大小不能超过 ${MAX_FILE_MIB}MB")
             return
         }
 

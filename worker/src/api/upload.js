@@ -9,7 +9,8 @@ import { normalizeContentType, safeFilenameExtension, sanitizeFilename } from '.
 import { validateSession } from '../session.js';
 import { errorResponse, requestBodyTooLarge } from '../utils.js';
 import { getFileStorage, hasFileStorage } from '../storage/index.ts';
-import { proxyCeiling, uploadLimits } from '../storage/direct-config.ts';
+import { MIB, proxyCeiling, uploadLimits } from '../storage/direct-config.ts';
+import { putChunkedFile } from '../storage/chunked-upload.ts';
 import { isDirectFile, serveDirectFile } from '../storage/direct-read.ts';
 import { ApiError } from '../errors.js';
 
@@ -189,14 +190,20 @@ export async function saveUploadedFile(env, session, file, { clientUploadId = nu
     if (existing) return { file: existing, created: false };
   }
 
-  const extension = file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.')) : '';
-  const key = `${session.userId}/${Date.now()}-${crypto.randomUUID()}${extension}`;
   const filename = sanitizeFilename(file.name);
-  const encryptedFile = await encryptAttachment(env, await file.arrayBuffer(), key);
-  await storage.put(key, encryptedFile, {
-    httpMetadata: { contentType, cacheControl: FILE_RESPONSE_CACHE_CONTROL },
-    customMetadata: { filename, edgechatEncryption: 'v1' }
-  });
+  let key;
+  if (file.size > 20 * MIB && storage === env.FILES) {
+    key = `${session.userId}/direct-v2/${crypto.randomUUID()}`;
+    await putChunkedFile(env, key, file);
+  } else {
+    const extension = file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.')) : '';
+    key = `${session.userId}/${Date.now()}-${crypto.randomUUID()}${extension}`;
+    const encryptedFile = await encryptAttachment(env, await file.arrayBuffer(), key);
+    await storage.put(key, encryptedFile, {
+      httpMetadata: { contentType, cacheControl: FILE_RESPONSE_CACHE_CONTROL },
+      customMetadata: { filename, edgechatEncryption: 'v1' }
+    });
+  }
 
   try {
     await recordUploadedFile(env.DB, {
