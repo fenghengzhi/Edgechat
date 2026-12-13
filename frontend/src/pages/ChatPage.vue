@@ -15,6 +15,7 @@ import { isDemoMode } from '../runtime.js';
 import ConversationList from '../components/chat/ConversationList.vue';
 import InAppNotificationStack from '../components/chat/InAppNotificationStack.vue';
 import MessageList from '../components/chat/MessageList.vue';
+import { pauseOtherChatVideos } from '../components/chat/video-source.js';
 import MessageComposer from '../components/chat/MessageComposer.vue';
 import MessageContextMenu from '../components/chat/MessageContextMenu.vue';
 import PinnedMessageBar from '../components/chat/PinnedMessageBar.vue';
@@ -747,7 +748,7 @@ watch(
     />
 
     <!-- Right Main Chat Window -->
-    <main v-if="!isContactsView" class="chat-main">
+    <main v-if="!isContactsView" class="chat-main" @play.capture="pauseOtherChatVideos">
       <template v-if="activeRoom">
         <header class="chat-header" :class="{ 'chat-header--dm': activeRoom.kind === 'dm' }">
           <button

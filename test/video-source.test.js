@@ -1,9 +1,39 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_VIDEO_BLOB_BYTES, readVideoBlob } from '../frontend/src/components/chat/video-source.js';
+import { MAX_VIDEO_BLOB_BYTES, pauseOtherChatVideos, readVideoBlob } from '../frontend/src/components/chat/video-source.js';
 
 const url = 'https://chat.test/files/1%2Fvideo';
 const bytes = new Uint8Array([1, 2, 3, 4]);
+
+test('playing another chat video pauses the previous attachment or draft without rewinding', () => {
+  const player = (selector, currentTime) => ({
+    paused: false, currentTime,
+    matches: selectors => selectors.split(', ').includes(selector),
+    pause() { this.paused = true; },
+  });
+  const first = player('video.message-attachment__video', 42);
+  const second = player('video.message-attachment__video', 0);
+  const draft = player('video.pending-attachment__video', 7);
+  const call = player('video.call-video__remote', 0);
+  const voice = player('audio', 1);
+  const players = [first, second, draft, call, voice];
+  const currentTarget = { querySelectorAll: selector => players.filter(p => p.matches(selector)) };
+  const play = target => pauseOtherChatVideos({ target, currentTarget });
+
+  play(second);
+  assert.deepEqual(players.map(p => p.paused), [true, false, true, false, false]);
+  assert.equal(first.currentTime, 42);
+  play(first); // An already paused player's delayed event must be ignored.
+  play(call);
+  play(voice);
+  assert.equal(second.paused, false);
+  first.paused = false;
+  play(first);
+  assert.deepEqual(players.map(p => p.paused), [false, true, true, false, false]);
+  draft.paused = false;
+  play(draft);
+  assert.deepEqual(players.map(p => p.paused), [true, true, false, false, false]);
+});
 
 test('video recovery requests a complete file, reusing cached blocks until explicit retry', async t => {
   const signal = new AbortController().signal;

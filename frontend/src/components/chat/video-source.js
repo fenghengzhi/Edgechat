@@ -1,5 +1,16 @@
 export const MAX_VIDEO_BLOB_BYTES = 50 * 1024 * 1024;
 
+const chatVideos = 'video.message-attachment__video, video.pending-attachment__video';
+
+// Native play events do not bubble. Capture them on the conversation pane
+// so replacement players, cached videos and draft previews behave alike.
+export function pauseOtherChatVideos({ target, currentTarget }) {
+  if (target.paused || !target.matches(chatVideos)) return;
+  for (const video of currentTarget.querySelectorAll(chatVideos)) {
+    if (video !== target && !video.paused) video.pause();
+  }
+}
+
 async function fetchVideo(src, options) {
   // On a first visit the service worker may still be installing when a
   // native range load fails. Use the same authenticated reader in the page.
