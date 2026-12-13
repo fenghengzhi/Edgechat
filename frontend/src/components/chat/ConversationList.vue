@@ -20,6 +20,10 @@ defineProps({
 		type: Function,
 		default: () => false,
 	},
+	roomNotificationMode: {
+		type: Function,
+		default: () => "all",
+	},
 });
 
 const emit = defineEmits(["select"]);
@@ -62,7 +66,15 @@ const emit = defineEmits(["select"]);
 						:aria-label="t('chat.muted')"
 					>
 						<BellOff :size="14" aria-hidden="true" />
-						</span>
+					</span>
+					<span
+						v-else-if="roomNotificationMode(item) === 'mentions'"
+						class="sidebar-muted-indicator"
+						:title="t('chat.groupMentions')"
+						:aria-label="t('chat.groupMentions')"
+					>
+						<AtSign :size="14" aria-hidden="true" />
+					</span>
 						<span v-if="item.mentionUnreadCount > 0" class="sidebar-mention-badge">
 							<AtSign :size="13" aria-hidden="true" />
 							{{ t("chat.mentionedMe") }}

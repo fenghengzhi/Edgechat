@@ -77,6 +77,15 @@ class HuaweiPushContractTest {
             assertEquals(4, dm.getInt("id"))
             assertEquals(login.origin, dm.getString("serverOrigin"))
             assertNull(InboxNotifications.consume(context, message))
+            for (kind in listOf("public", "private")) {
+                val group = launch().putExtra("type", "message").putExtra("messageId", "10")
+                    .putExtra("roomKind", kind).putExtra("attention", "1")
+                val opened = InboxNotifications.consume(context, group)!!
+                assertEquals(kind, opened.getString("kind"))
+                assertEquals(4, opened.getInt("id"))
+                assertEquals(login.userId, opened.getInt("recipientId"))
+                assertNull(InboxNotifications.consume(context, group))
+            }
             val call = launch().putExtra("type", "call").putExtra("media", "video")
                 .putExtra("expiresAt", (System.currentTimeMillis() + 20_000).toString())
                 .putExtra("callId", id).putExtra("action", "answer").putExtra("notificationAction", "decline")

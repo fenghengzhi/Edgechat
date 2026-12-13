@@ -1,6 +1,7 @@
 import { ApiError } from './errors.js';
 import { hashOpaqueToken } from './mobile-session.js';
 import { handledByNativeInbox } from './do-bridge.js';
+import { isGroupChannelKind } from '../../shared/group-channel.ts';
 
 const oauthUrl = 'https://oauth-login.cloud.huawei.com/oauth2/v3/token';
 const authCache = new WeakMap();
@@ -57,21 +58,27 @@ export async function verifyHuaweiDeployment(env, challenge, send = fetch) {
 
 function messageBody(subscription, userId, event, ttl, categories) {
   const call = event.type === 'call';
+  const group = !call && isGroupChannelKind(event.roomKind);
   const category = call ? 'VOIP' : 'IM';
-  const preview = subscription.preview === true;
-  const text = call ? (event.media === 'video' ? '视频来电' : '语音来电') : '收到一条新私信';
+  const preview = group ? subscription.groupPreview === true : subscription.preview === true;
+  const text = call ? (event.media === 'video' ? '视频来电' : '语音来电')
+    : group ? '收到一条新群消息' : '收到一条新私信';
+  const snippet = event.preview || attachmentLabels[event.attachmentKind] || text;
+  const body = group && event.senderName ? `${event.senderName}：${snippet}` : snippet;
   // HMS renders the notification even with no app process. Its visible text
   // is readable by the provider. Send no names or previews without opt-in.
   const notification = {
-    title: (preview && event.senderName) || 'EdgeChat',
-    body: (!call && preview && (event.preview || attachmentLabels[event.attachmentKind])) || text,
+    title: (preview && (group ? event.roomName : event.senderName)) || 'EdgeChat',
+    body: call || !preview ? text : body,
     visibility: 'PRIVATE', foreground_show: false, click_action: { type: 3 },
-    ...(call ? { notify_id: callNotificationId, auto_clear: ttl * 1000 } : { tag: 'edgechat:dm:' + event.roomId }),
+    ...(call ? { notify_id: callNotificationId, auto_clear: ttl * 1000 }
+      : { tag: `edgechat:${group ? event.roomKind : 'dm'}:${event.roomId}` }),
   };
   // Push Kit passes string extras to the launcher. No login credential, SDP,
   // attachment URL or command to accept a call is ever part of the payload.
   const data = {
     instance: subscription.instance, recipientId: String(userId), type: event.type, roomId: String(event.roomId),
+    ...(group && { roomKind: event.roomKind, attention: event.attention ? '1' : '0' }),
     ...(call ? { callId: event.callId, media: event.media, expiresAt: String(event.expiresAt) }
       : { messageId: String(event.messageId) }),
   };

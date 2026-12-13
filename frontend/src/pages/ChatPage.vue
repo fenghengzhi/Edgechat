@@ -1,11 +1,12 @@
 <script setup>
-import { ArrowLeft, Ban, Bell, BellOff, ContactRound, Menu, MessageCircle, Phone, Video, Settings, UsersRound } from '@lucide/vue';
+import { ArrowLeft, AtSign, Ban, Bell, BellOff, ContactRound, Menu, MessageCircle, Phone, Video, Settings, UsersRound } from '@lucide/vue';
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   consumeNativeRoomTarget,
   getStoredNativeServerOrigin,
   isCapacitorAndroid,
+  nativeHuaweiPush,
   setNativeChatOpen,
   NATIVE_ROOM_OPEN_EVENT
 } from '../capacitor-platform.ts';
@@ -108,6 +109,9 @@ const {
   notificationToggleDisabled,
   syncNotificationPermission,
   toggleNotifications,
+  roomNotificationMode,
+  setRoomNotificationMode,
+  backgroundError,
   isRoomMuted,
   toggleRoomMuted,
   shouldNotifyRoom,
@@ -120,6 +124,7 @@ const {
   }
 });
 const activeRoomMuted = computed(() => isRoomMuted(activeRoom.value));
+const activeNotificationMode = computed(() => roomNotificationMode(activeRoom.value));
 const {
   inAppNotifications,
   showInAppNotification,
@@ -380,6 +385,24 @@ async function openRoomFromNotification(room) {
 
 function toggleActiveRoomMute() {
   if (activeRoom.value) toggleRoomMuted(activeRoom.value);
+}
+
+async function changeGroupNotifications(mode) {
+  const room = activeRoom.value;
+  try {
+    await setRoomNotificationMode(room, mode);
+    if (!isCapacitorAndroid || !notificationsEnabled.value) return;
+    // The bridge serializes status reads behind pending Huawei registration changes.
+    const status = await nativeHuaweiPush();
+    if (room !== activeRoom.value || mode !== activeNotificationMode.value) return;
+    if (backgroundError.value || (status.requested && (!status.registered || status.error))) {
+      error.value = t('chat.groupNotificationsSyncFailed');
+    } else if (error.value === t('chat.groupNotificationsSyncFailed')) {
+      error.value = '';
+    }
+  } catch {
+    if (room === activeRoom.value) error.value = t('settings.push.saveFailed');
+  }
 }
 
 async function logout() { await voiceCall.hangup(); await store.logout(); router.push('/login'); }
@@ -704,6 +727,7 @@ watch(
 		  :active-key="activeRoomKey"
 		  :loading="sidebarLoading"
 		  :is-room-muted="isRoomMuted"
+		  :room-notification-mode="roomNotificationMode"
 		  @select="selectConversation"
 		/>
 
@@ -783,7 +807,28 @@ watch(
               <Ban :size="19" aria-hidden="true" />
               <span>{{ activeDmBlockedByMe ? t('chat.unblock') : t('chat.block') }}</span>
             </button>
+            <label
+              v-if="activeRoom.kind !== 'dm'"
+              class="chat-header__button group-notifications"
+              :class="{ 'chat-header__button--active': activeNotificationMode !== 'all' }"
+              :title="t('chat.groupNotifications')"
+            >
+              <AtSign v-if="activeNotificationMode === 'mentions'" :size="19" aria-hidden="true" />
+              <BellOff v-else-if="activeRoomMuted" :size="19" aria-hidden="true" />
+              <Bell v-else :size="19" aria-hidden="true" />
+              <span aria-hidden="true">{{ t('chat.groupNotifications') }}</span>
+              <select
+                :value="activeNotificationMode"
+                :aria-label="t('chat.groupNotifications')"
+                @change="changeGroupNotifications($event.target.value)"
+              >
+                <option value="all">{{ t('chat.groupAll') }}</option>
+                <option value="mentions">{{ t('chat.groupMentions') }}</option>
+                <option value="none">{{ t('chat.mute') }}</option>
+              </select>
+            </label>
             <button
+              v-else
               type="button"
               class="chat-header__button"
               :class="{ 'chat-header__button--active': activeRoomMuted }"
@@ -1377,6 +1422,21 @@ watch(
   color: var(--chat-ink);
 }
 
+.group-notifications {
+  position: relative;
+}
+
+/* Let Android present its native picker across the whole bell touch target. */
+.group-notifications select {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
 .chat-header__button--active {
   border-color: var(--chat-line);
   background: var(--chat-selected);
@@ -1399,6 +1459,7 @@ watch(
 .right-sidebar-action:focus-visible,
 .right-sidebar-user:focus-visible,
 .chat-header__button:focus-visible,
+.group-notifications:focus-within,
 .chat-header__back:focus-visible,
 .load-more-btn:focus-visible,
 .empty-start:focus-visible {

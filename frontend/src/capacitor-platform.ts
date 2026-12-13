@@ -36,16 +36,21 @@ type NativeNotification = {
 	roomKind?: string;
 	roomId?: number;
 	messageId?: number;
+	attention?: boolean;
+	groupPreviewText?: string;
 	avatarUrl?: string;
 };
 
+type HuaweiPushOptions = { enabled?: boolean; preview?: boolean; groupPreview?: boolean };
+
 interface EdgeChatNativePlugin {
-	huaweiPush(options: { enabled?: boolean; preview?: boolean }): Promise<{
+	huaweiPush(options: HuaweiPushOptions): Promise<{
 		available: boolean;
 		configured: boolean;
 		requested: boolean;
 		registered: boolean;
 		preview: boolean;
+		groupPreview: boolean;
 		error: "" | "token" | "configuration" | "network" | "registration" | "notifications";
 	}>;
 	configureInbox(options: {
@@ -54,6 +59,7 @@ interface EdgeChatNativePlugin {
 		origin?: string;
 		token?: string;
 		mutedRooms?: string[];
+		silentRooms?: string[];
 	}): Promise<{ active: boolean }>;
 	setChatOpen(options: { open: boolean }): Promise<void>;
 	offlinePush(options: { enabled?: boolean }): Promise<{
@@ -131,7 +137,7 @@ export function nativeOfflinePush(enabled?: boolean) {
 	return EdgeChatNative.offlinePush({ enabled });
 }
 
-export function nativeHuaweiPush(options: { enabled?: boolean; preview?: boolean } = {}) {
+export function nativeHuaweiPush(options: HuaweiPushOptions = {}) {
 	return EdgeChatNative.huaweiPush(options);
 }
 
@@ -227,12 +233,12 @@ export function getNativeNotificationBridge() {
 
 	return {
 		origin: getStoredNativeServerOrigin(),
-		async configure(userId: number, enabled: boolean, mutedRooms: string[]) {
+		async configure(userId: number, enabled: boolean, mutedRooms: string[], silentRooms: string[] = []) {
 			const origin = getStoredNativeServerOrigin();
 			const token = getStoredToken();
 			if (enabled && (!token || !origin || !userId)) return false;
 			const result = await EdgeChatNative.configureInbox(
-				enabled ? { enabled, userId, origin, token, mutedRooms } : { enabled },
+				enabled ? { enabled, userId, origin, token, mutedRooms, silentRooms } : { enabled },
 			);
 			return result.active;
 		},

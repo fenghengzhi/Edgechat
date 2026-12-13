@@ -8,7 +8,8 @@ import org.json.JSONObject
 
 internal object HuaweiNotification {
     private const val CALL_ID = 45108
-    private val fields = listOf("instance", "recipientId", "type", "roomId", "messageId", "callId", "media", "expiresAt")
+    private val fields = listOf("instance", "recipientId", "type", "roomId", "roomKind", "attention",
+        "messageId", "callId", "media", "expiresAt")
     private val callId = Regex("[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 
     fun dismissCall(context: Context) {
@@ -21,10 +22,10 @@ internal object HuaweiNotification {
     fun consume(context: Context, intent: Intent): JSObject? {
         if (!intent.hasExtra("instance")) return null
         val login = NativeInbox.session(context) ?: return null
-        val data = fields.associateWith { intent.getStringExtra(it).orEmpty() }
+        val data = fields.filter { intent.hasExtra(it) }.associateWith { intent.getStringExtra(it).orEmpty() }
         intent.removeExtra("instance")
         val room = room(login, data) ?: return null
-        val target = JSObject().put("kind", "dm").put("id", room)
+        val target = JSObject().put("kind", data["roomKind"] ?: "dm").put("id", room)
             .put("recipientId", login.userId).put("serverOrigin", login.origin)
         if (data["type"] == "call") {
             NativeInbox.dismissCall(context, data.getValue("callId"))
@@ -40,11 +41,12 @@ internal object HuaweiNotification {
         // A callback means HMS left presentation to us. The user can leave
         // the foreground while the callback is in flight.
         if (NativeInbox.resumed && NativeInbox.chatOpen) return
-        val preview = login.huawei?.preview == true
+        val kind = data["roomKind"] ?: "dm"
+        val preview = login.canPreview(kind)
         val name = title.takeIf { preview && it.isNotBlank() } ?: "EdgeChat"
         if (data["type"] == "message") {
-            NativeInbox.message(context, login, "dm", room, data.getValue("messageId").toLong(),
-                name, if (preview) body else "", null)
+            NativeInbox.message(context, login, kind, room, data.getValue("messageId").toLong(),
+                name, if (preview) body else "", null, attention = data["attention"] == "1")
         } else {
             NativeInbox.incoming(context, login, JSONObject(data), name)
         }
@@ -55,11 +57,17 @@ internal object HuaweiNotification {
         if (!binding.registered || data["instance"] != binding.instance ||
             data["recipientId"]?.toIntOrNull() != login.userId) return null
         val room = data["roomId"]?.toIntOrNull()?.takeIf { it > 0 } ?: return null
-        if (login.muted("dm", room)) return null
+        // Existing direct messages and calls omit roomKind.
+        val kind = data["roomKind"] ?: "dm"
         return when (data["type"]) {
-            "message" -> room.takeIf { (data["messageId"]?.toLongOrNull() ?: 0L) > 0 }
+            "message" -> room.takeIf {
+                (data["messageId"]?.toLongOrNull() ?: 0L) > 0 &&
+                    (kind == "dm" || data["attention"] in setOf("0", "1")) &&
+                    login.acceptsMessage(kind, room, data["attention"] == "1")
+            }
             "call" -> room.takeIf {
-                callId.matches(data["callId"].orEmpty()) && data["media"] in setOf("audio", "video") &&
+                kind == "dm" && !login.muted(kind, room) && callId.matches(data["callId"].orEmpty()) &&
+                    data["media"] in setOf("audio", "video") &&
                     (data["expiresAt"]?.toLongOrNull() ?: 0L) > now
             }
             else -> null

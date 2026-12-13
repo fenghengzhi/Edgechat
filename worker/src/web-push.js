@@ -7,6 +7,7 @@ import { createHuaweiSender, huaweiAppId, huaweiEndpointId } from './huawei-push
 import { publicFileUrl } from './utils.js';
 import { normalizeContentType } from './attachment-metadata.js';
 import { createMessageMarkdownParser, markdownToPlainText } from '../../shared/message-markdown.ts';
+import { isGroupChannelKind } from '../../shared/group-channel.ts';
 
 const maxDevices = 8;
 let previewMarkdown;
@@ -96,6 +97,18 @@ function mutedRooms(muted = []) {
   return [...new Set(muted)];
 }
 
+function groupModes(value) {
+  // Older APKs have neither group preference sync nor group notification routing.
+  // An explicit empty map opts the installation into the default (all messages).
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 1024 ||
+    !Object.entries(value).every(([key, mode]) => /^(public|private):[1-9]\d*$/.test(key) &&
+      Number.isSafeInteger(Number(key.split(':')[1])) && ['all', 'mentions', 'none'].includes(mode))) {
+    throw new ApiError('群聊通知设置无效', 400);
+  }
+  return value;
+}
+
 async function validateSubscription(body) {
   const endpoint = validatedEndpoint(body?.endpoint);
   try {
@@ -143,13 +156,14 @@ export async function saveHuaweiSubscription(env, session, body) {
   const appId = huaweiAppId(env);
   if (!appId) throw new ApiError('服务器尚未配置华为推送', 503);
   if (body?.appId !== appId) throw new ApiError('华为应用 ID 与服务器不匹配', 400);
-  const { token, previousToken, instance, preview = false } = body;
-  if (typeof preview !== 'boolean') throw new ApiError('华为推送预览选项无效', 400);
+  const { token, previousToken, instance, preview = false, groupPreview = false } = body;
+  if (typeof preview !== 'boolean' || typeof groupPreview !== 'boolean') throw new ApiError('华为推送预览选项无效', 400);
   const endpointId = await huaweiEndpointId(token, instance);
   const previous = previousToken && previousToken !== token
     ? await boundHuaweiDevice(env, session, await huaweiEndpointId(previousToken, instance), instance) : null;
   await storeSubscription(env, session, endpointId, {
     provider: 'huawei', appId, token, instance, preview, mutedDmRoomIds: mutedRooms(body.mutedDmRoomIds),
+    groupModes: groupModes(body.groupModes), groupPreview,
   }, previous);
 }
 
@@ -207,8 +221,12 @@ export async function removeSessionPushSubscriptions(env, session) {
     .bind(session.userId, await hashOpaqueToken(session.token), session.deviceSessionId ?? null).run();
 }
 
+async function readSubscription(env, row) {
+  return JSON.parse(await decryptSecretValue(env, row.subscription, subscriptionContext(row.user_id, row.endpoint_id)));
+}
+
 async function deliver(env, row, event, vapid, send, huawei) {
-  const subscription = JSON.parse(await decryptSecretValue(env, row.subscription, subscriptionContext(row.user_id, row.endpoint_id)));
+  const subscription = await readSubscription(env, row);
   if (subscription.mutedDmRoomIds.includes(event.roomId)) return;
   if (subscription.provider === 'huawei') return huawei?.(row, subscription, event);
   if (!vapid) return;
@@ -230,6 +248,11 @@ async function deliver(env, row, event, vapid, send, huawei) {
   }
 }
 
+const activeSubscription = `u.deleted_at IS NULL AND ${activeUserSql('u')}
+  AND p.session_version = u.session_version AND p.valid_until > ?3
+  AND (p.device_session_id IS NULL OR EXISTS (SELECT 1 FROM device_sessions d WHERE d.id = p.device_session_id
+    AND d.user_id = u.id AND d.revoked_at IS NULL AND d.session_version = u.session_version AND d.expires_at > CURRENT_TIMESTAMP))`;
+
 export async function notifyDmDevices(env, senderId, event, send = fetch) {
   const vapid = pushConfig(env);
   const huawei = createHuaweiSender(env, send);
@@ -242,10 +265,7 @@ export async function notifyDmDevices(env, senderId, event, send = fetch) {
       JOIN users u ON u.id = receiver.user_id JOIN web_push_subscriptions p ON p.user_id = u.id
       WHERE c.id = ?1 AND c.kind = 'dm' AND c.deleted_at IS NULL
         AND (SELECT COUNT(*) FROM channel_members WHERE channel_id = c.id) = 2
-        AND u.deleted_at IS NULL AND ${activeUserSql('u')}
-        AND p.session_version = u.session_version AND p.valid_until > ?3
-        AND (p.device_session_id IS NULL OR EXISTS (SELECT 1 FROM device_sessions d WHERE d.id = p.device_session_id
-          AND d.user_id = u.id AND d.revoked_at IS NULL AND d.session_version = u.session_version AND d.expires_at > CURRENT_TIMESTAMP))
+        AND ${activeSubscription}
         AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id = sender.user_id AND b.blocked_id = u.id)
           OR (b.blocker_id = u.id AND b.blocked_id = sender.user_id)) LIMIT ?4`)
       .bind(event.roomId, senderId, Date.now(), maxDevices).all();
@@ -256,5 +276,61 @@ export async function notifyDmDevices(env, senderId, event, send = fetch) {
   } catch {
     // Endpoints and message data must never appear in logs or interrupt a committed message/call.
     console.warn('web_push_dispatch_failed');
+  }
+}
+
+// Only the signed-in Huawei installation that supplied its group preferences
+// can receive group push. The encrypted subscription is never sent to the inbox.
+export async function notifyGroupDevices(env, room, message, send = fetch) {
+  const huawei = createHuaweiSender(env, send);
+  if (!huawei || !isGroupChannelKind(room.kind)) return;
+  const roomId = Number(room.id), messageId = Number(message.id);
+  const key = `${room.kind}:${roomId}`;
+  const pageSize = 32;
+  const concurrency = 5;
+  let after = '';
+  try {
+    // Re-check membership and derive attention from the committed message.
+    // An external sender's identifier is not a local user ID.
+    const recipients = env.DB.prepare(`SELECT p.*, c.name AS room_name, author.username,
+        COALESCE(m.external_sender_name, author.display_name) AS display_name,
+        (m.reply_to_sender_id = u.id OR EXISTS
+          (SELECT 1 FROM json_each(m.mention_user_ids) mention WHERE mention.value = u.id)) AS attention
+      FROM channels c JOIN messages m ON m.channel_id = c.id AND m.id = ?2 AND m.deleted_at IS NULL
+      JOIN channel_members receiver ON receiver.channel_id = c.id
+      JOIN users u ON u.id = receiver.user_id JOIN web_push_subscriptions p ON p.user_id = u.id
+      LEFT JOIN users author ON author.id = m.sender_id
+      WHERE c.id = ?1 AND c.kind = ?4 AND c.deleted_at IS NULL AND ${activeSubscription}
+        AND (m.sender_kind = 'external' OR (
+          author.id != u.id AND author.deleted_at IS NULL AND ${activeUserSql('author')}
+          AND EXISTS (SELECT 1 FROM channel_members sender WHERE sender.channel_id = c.id AND sender.user_id = author.id)
+          AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id = author.id AND b.blocked_id = u.id)
+            OR (b.blocker_id = u.id AND b.blocked_id = author.id))))
+        AND p.endpoint_id > ?5 ORDER BY p.endpoint_id LIMIT ?6`);
+    for (;;) {
+      const { results } = await recipients.bind(roomId, messageId, Date.now(), room.kind, after, pageSize).all();
+      if (!results.length) return;
+      const event = {
+        ...notificationPayload({ type: 'message', roomId, messageId, content: message.content, attachment: message.attachment }, results[0]),
+        roomKind: room.kind, roomName: shortText(results[0].room_name, 64),
+      };
+      // Limit outbound concurrency without applying the per-user device cap to a whole group.
+      for (let i = 0; i < results.length; i += concurrency) {
+        const deliveries = await Promise.allSettled(results.slice(i, i + concurrency).map(async row => {
+          const subscription = await readSubscription(env, row);
+          if (subscription.provider !== 'huawei' || !subscription.groupModes) return;
+          const mode = subscription.groupModes[key] ?? 'all';
+          const attention = Boolean(row.attention);
+          if (mode === 'all' || (mode === 'mentions' && attention)) {
+            await huawei(row, subscription, { ...event, attention });
+          }
+        }));
+        if (deliveries.some(result => result.status === 'rejected')) console.warn('group_push_delivery_failed');
+      }
+      if (results.length < pageSize) return;
+      after = results.at(-1).endpoint_id;
+    }
+  } catch {
+    console.warn('group_push_dispatch_failed');
   }
 }

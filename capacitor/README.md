@@ -19,11 +19,23 @@ The Debug APK is written to `capacitor/android/app/build/outputs/apk/debug/app-d
 
 ## Huawei Push Kit
 
-When a registered installation handles a private message or invitation on its native WebSocket it acknowledges that specific event. The Worker waits up to 1.4 seconds for this receipt if the inbox still has a native connection. It sends via Push Kit if there is no receipt or the connection has disappeared. Other devices still get their own notifications. Late receipts may cause a duplicate. Huawei can limit delivery until it approves the relevant message category.
+When a registered installation handles a group message, private message or invitation on its native WebSocket it acknowledges that specific event. The Worker waits up to 1.4 seconds for this receipt if the inbox still has a native connection. It sends via Push Kit if there is no receipt or the connection has disappeared. Other devices still get their own notifications. Late receipts may cause a duplicate. Huawei can limit delivery until it approves the relevant message category.
 
 This fork also builds a signed `edgechat-huawei` artifact on trusted pushes to master. Unzip it and install `edgechat-huawei.apk` on a phone that supports Android APKs and HMS Core. The Huawei package `com.fenghengzhi.edgechat` is independent of the standard APK. Sign in again, allow notifications, then enable Huawei Push under message and call settings. No ntfy installation is needed. Switching providers replaces the previous offline subscription for that login.
 
-The Worker uses Huawei notification messages so the system can show an alert when the app process is gone. Huawei receives the device push token, the notification type and opaque routing fields. By default the notification omits names and message text. The preview option sends the sender's name and a short text preview to Huawei for display. Tapping a call opens the app for verification and manual pickup. Force stops, disabled notifications and vendor limits can prevent delivery.
+The Worker uses Huawei notification messages so the system can show an alert when the app process is gone. Huawei receives the device push token, the notification type, routing identifiers and a flag for mentions or replies. Previews are off by default. Private previews share the sender's name and a short preview with Huawei. Group previews have their own switch and also share the group name. Enabling private previews does not enable group previews. Tapping a message opens its conversation. Tapping a call opens the app for verification and manual pickup. Force stops, disabled notifications and vendor limits can prevent delivery.
+
+### Group notifications
+
+Install the updated Huawei APK and open it while connected so it can sync preferences. Earlier APKs continue to receive private messages and calls only through Push Kit. Use the bell, @ or muted bell in each group header to choose a mode for this account on this device.
+
+| Mode | Alerts |
+| --- | --- |
+| All messages (default) | New messages from other members and connected bridges |
+| Mentions and replies only | A verified mention of you or a direct reply to your message, including both together as one alert |
+| Mute | No alerts, including mentions and replies |
+
+Groups muted in earlier versions keep the mentions and replies setting. Unread counts still update in every mode. The Worker checks group membership and the encrypted device preferences before sending. If sync fails, the previous server preferences may still apply until reconnection or a successful retry in notification settings. More than 1,024 non-default group settings disables offline group delivery for that installation to avoid dropping mute rules. Web Push and ntfy continue to deliver offline private messages and calls only.
 
 For another deployment, register your own package and SHA-256 **signing certificate** fingerprint in the Huawei Android console and enable Push Kit. Use your own package ID, public APP ID and certificate digest in Gradle and the Android workflow. Set `HUAWEI_APP_ID` to the public numeric identifier for the build. Without it the standard build excludes Huawei SDK dependencies. Keep the two signing secrets `HUAWEI_KEYSTORE_BASE64` and `HUAWEI_KEYSTORE_PASSWORD` in GitHub Actions. The workflow signs with a PKCS#12 key named `edgechat` after Gradle has finished.
 

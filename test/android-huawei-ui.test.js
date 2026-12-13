@@ -17,7 +17,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function settings({ enabled = true, available = true, usingNtfy = false } = {}) {
   const notificationsEnabled = Vue.ref(enabled);
-  const huawei = { available, configured: available, requested: false, registered: false, preview: false, error: '' };
+  const huawei = { available, configured: available, requested: false, registered: false, preview: false, groupPreview: false, error: '' };
   const ntfy = { available: usingNtfy, requested: usingNtfy, registered: usingNtfy };
   const window = new EventTarget();
   const timers = new Set();
@@ -49,6 +49,7 @@ async function settings({ enabled = true, available = true, usingNtfy = false } 
           if (options.enabled) ntfy.requested = ntfy.registered = false;
         }
         if (!huawei.error && options.preview !== undefined) huawei.preview = options.preview;
+        if (!huawei.error && options.groupPreview !== undefined) huawei.groupPreview = options.groupPreview;
       }
       return { ...huawei };
     },
@@ -56,7 +57,7 @@ async function settings({ enabled = true, available = true, usingNtfy = false } 
   const view = Vue.proxyRefs(setup);
   function find(label) {
     function visit(node) {
-      if (node.type === label || node.children === label || node.children?.[0]?.children === label) return node;
+      if (node.type === label || node.props?.id === label || node.children === label || node.children?.[0]?.children === label) return node;
       if (Array.isArray(node.children)) return node.children.map(visit).find(Boolean);
     }
     return visit(render({}, [], {}, view));
@@ -70,7 +71,7 @@ async function settings({ enabled = true, available = true, usingNtfy = false } 
 test('Huawei Push replaces ntfy, shows generic notifications first and saves previews only on request', async () => {
   const page = await settings({ usingNtfy: true });
   await page.click('huaweiSwitch');
-  assert.deepEqual(page.writes, [{ enabled: true, preview: false }]);
+  assert.deepEqual(page.writes, [{ enabled: true, preview: false, groupPreview: false }]);
   assert.ok(page.find('huaweiWaiting'));
   assert.ok(!page.find('offline') && !page.find('disconnect'));
   page.huawei.registered = true;
@@ -78,6 +79,7 @@ test('Huawei Push replaces ntfy, shows generic notifications first and saves pre
   assert.equal(page.timers.size, 0);
   assert.ok(page.find('huaweiRegistered') && page.find('huaweiPrivacy'));
   assert.equal(page.find('input').props.checked, false);
+  assert.equal(page.find('huawei-group-preview').props.checked, false);
   await page.click('input');
   assert.deepEqual(page.writes.at(-1), { preview: true });
   assert.equal(page.find('input').props.checked, true);
@@ -89,6 +91,35 @@ test('Huawei Push replaces ntfy, shows generic notifications first and saves pre
   assert.ok(page.find('connect') && !page.find('input'));
 });
 
+test('upgrading with DM previews keeps group previews off until explicitly enabled', async () => {
+  const page = await settings();
+  page.huawei.requested = page.huawei.registered = page.huawei.preview = true;
+  delete page.huawei.groupPreview;
+  page.window.dispatchEvent(new Event('focus'));
+  await flush();
+  assert.equal(page.find('input').props.checked, true);
+  assert.equal(page.find('huawei-group-preview').props.checked, false);
+  assert.deepEqual(page.writes, []);
+  await page.click('huawei-group-preview');
+  assert.deepEqual(page.writes.at(-1), { groupPreview: true });
+  assert.equal(page.find('huawei-group-preview').props.checked, true);
+  assert.equal(page.find('input').props.checked, true);
+  await page.click('input');
+  assert.deepEqual(page.writes.at(-1), { preview: false });
+  assert.equal(page.find('huawei-group-preview').props.checked, true);
+  assert.equal(page.find('input').props.checked, false);
+  page.huawei.error = 'network';
+  await page.click('huawei-group-preview');
+  assert.deepEqual(page.writes.at(-1), { groupPreview: false });
+  assert.equal(page.find('huawei-group-preview').props.checked, true);
+  assert.ok(page.find('settings.push.saveFailed'));
+  page.huawei.error = '';
+  await page.click('common.retry');
+  assert.deepEqual(page.writes.at(-1), { groupPreview: false });
+  assert.equal(page.find('huawei-group-preview').props.checked, false);
+  page.unmount();
+});
+
 test('the main notification toggle retains the binding until remote unsubscription succeeds', async () => {
   const page = await settings();
   await page.click('huaweiEnable');
@@ -98,9 +129,23 @@ test('the main notification toggle retains the binding until remote unsubscripti
   assert.deepEqual(page.writes.at(-1), { enabled: false });
   assert.ok(page.find('settings.push.saveFailed') && page.find('huaweiDisable'));
   page.huawei.offline = false;
-  await page.click('toggle');
+  await page.click('common.retry');
   assert.equal(page.huawei.requested, false);
   assert.ok(!page.find('huawei'));
+});
+
+test('a preference sync failure can be retried on an already registered Huawei device', async () => {
+  const page = await settings();
+  page.huawei.requested = page.huawei.registered = page.huawei.preview = true;
+  page.huawei.error = 'network';
+  page.window.dispatchEvent(new Event('focus'));
+  await flush();
+  assert.ok(page.find('settings.push.saveFailed'));
+  await page.click('common.retry');
+  assert.deepEqual(page.writes.at(-1), { enabled: true });
+  assert.equal(page.huawei.preview, true);
+  assert.equal(page.timers.size, 1);
+  page.unmount();
 });
 
 test('registration retries do not pile up polls or resume after leaving the settings page', async () => {

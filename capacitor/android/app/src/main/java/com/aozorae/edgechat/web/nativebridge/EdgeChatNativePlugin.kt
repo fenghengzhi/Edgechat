@@ -175,12 +175,12 @@ class EdgeChatNativePlugin : Plugin() {
     fun configureInbox(call: PluginCall) {
         try {
             val next = if (call.getBoolean("enabled") == true) {
-                val muted = call.data.optJSONArray("mutedRooms")
                 InboxSession(
                     call.getString("origin") ?: return call.reject("缺少服务地址"),
                     call.getInt("userId") ?: return call.reject("缺少用户 ID"),
                     call.getString("token") ?: return call.reject("缺少会话"),
-                    (0 until (muted?.length() ?: 0)).mapNotNull { muted?.optString(it) }.toSet(),
+                    call.data.optJSONArray("mutedRooms").roomKeys(),
+                    silentRooms = call.data.optJSONArray("silentRooms").roomKeys(),
                 )
             } else null
             val active = NativeInbox.configure(context, next)
@@ -192,7 +192,8 @@ class EdgeChatNativePlugin : Plugin() {
 
     @PluginMethod
     fun huaweiPush(call: PluginCall) {
-        HuaweiPush.settings(context.applicationContext, call.getBoolean("enabled"), call.getBoolean("preview")) {
+        HuaweiPush.settings(context.applicationContext, call.getBoolean("enabled"), call.getBoolean("preview"),
+            call.getBoolean("groupPreview")) {
             call.resolve(it)
         }
     }
@@ -215,10 +216,13 @@ class EdgeChatNativePlugin : Plugin() {
     @PluginMethod
     fun showNotification(call: PluginCall) {
         val login = NativeInbox.session(context) ?: return call.resolve(JSObject().put("shown", false))
-        NativeInbox.message(context, login, call.getString("roomKind").orEmpty(),
+        val kind = call.getString("roomKind").orEmpty()
+        val preview = if (kind != "dm" && login.huawei?.groupPreview == true) call.getString("groupPreviewText") else null
+        val shown = NativeInbox.message(context, login, kind,
             call.data.optInt("roomId"), call.data.optLong("messageId"), call.getString("title").orEmpty(),
-            call.getString("body").orEmpty(), call.getString("avatarUrl"))
-        call.resolve(JSObject().put("shown", true))
+            preview.orEmpty().ifBlank { call.getString("body").orEmpty() }, call.getString("avatarUrl"),
+            attention = call.getBoolean("attention") == true)
+        call.resolve(JSObject().put("shown", shown))
     }
 
     @PluginMethod

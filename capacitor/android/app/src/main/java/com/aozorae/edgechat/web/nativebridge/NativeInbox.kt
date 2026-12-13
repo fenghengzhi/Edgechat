@@ -49,7 +49,7 @@ object NativeInbox {
             context.getSharedPreferences("inbox.latest", Context.MODE_PRIVATE).edit().clear().apply()
         }
         if (login == null) return false
-        val next = if (sameUser) old!!.copy(mutedRooms = login.mutedRooms) else login
+        val next = if (sameUser) old!!.copy(mutedRooms = login.mutedRooms, silentRooms = login.silentRooms) else login
         if (next != old) replace(context, next)
         if (next.pushInstance.isNotEmpty() && (next != old || registeredInstance != next.pushInstance)) {
             runCatching { OfflinePushService.register(context, next) }
@@ -146,20 +146,25 @@ object NativeInbox {
                 val id = room.optInt("id")
                 val attention = event.optBoolean("mentionsMe") || event.optBoolean("replyToMe")
                 val dm = kind == "dm"
-                if (login.muted(kind, id) && (dm || !attention)) return null
                 val sender = event.optJSONObject("sender")
-                val title = if (dm) sender?.optString("displayName").orEmpty().ifBlank {
+                val senderName = sender?.optString("displayName").orEmpty().ifBlank {
                     sender?.optString("username").orEmpty()
-                } else room.optString("name")
-                val preview = if (dm || attention) event.optString("contentPreview") else ""
+                }
+                val title = if (dm) senderName else room.optString("name")
+                val preview = when {
+                    !dm && login.huawei?.groupPreview == true ->
+                        listOf(senderName, event.optString("contentPreview")).filter { it.isNotBlank() }.joinToString("：")
+                    dm || attention -> event.optString("contentPreview")
+                    else -> ""
+                }
                 val messageId = event.optLong("messageId")
                 val handled = message(context, login, kind, id, messageId, title, preview,
-                    if (dm) sender?.optString("avatarUrl") else null, foreground)
-                if (handled && dm && messageId > 0) return ack(id)?.put("messageId", messageId)?.toString()
+                    if (dm) sender?.optString("avatarUrl") else null, foreground, attention)
+                if (handled && messageId > 0) return ack(id)?.put("messageId", messageId)?.toString()
             }
             "message" -> {
                 val id = event.optInt("roomId")
-                if (event.optInt("recipientId") != login.userId || login.muted("dm", id)) return null
+                if (event.optInt("recipientId") != login.userId) return null
                 message(context, login, "dm", id, event.optLong("messageId"),
                     event.optString("senderName"), event.optString("preview"), event.optString("avatarUrl"), foreground)
             }
@@ -187,16 +192,16 @@ object NativeInbox {
 
     @Synchronized
     fun message(context: Context, login: InboxSession, kind: String, roomId: Int, messageId: Long,
-                title: String, body: String, avatar: String?, foreground: Boolean = false): Boolean {
+                title: String, body: String, avatar: String?, foreground: Boolean = false,
+                attention: Boolean = false): Boolean {
         val current = session(context)?.takeIf { it.key == login.key } ?: return false
-        if (roomId <= 0 || kind !in setOf("dm", "public", "private")) return false
-        if (kind == "dm" && current.muted(kind, roomId)) return false
+        if (!current.acceptsMessage(kind, roomId, attention)) return false
         val latest = context.getSharedPreferences("inbox.latest", Context.MODE_PRIVATE)
         val room = roomId.toString()
         val last = latest.getLong(room, 0)
         if (messageId > 0 && messageId <= last) return messageId == last
         if (!foreground) {
-            val hidden = kind == "dm" && current.huawei?.preview == false
+            val hidden = !current.canPreview(kind)
             val posted = if (hidden) InboxNotifications.message(context, current, kind, roomId, "EdgeChat", "", null)
                 else InboxNotifications.message(context, current, kind, roomId, title, body, avatar)
             if (!posted) return false

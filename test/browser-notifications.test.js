@@ -259,13 +259,63 @@ test("Android 私信预览、头像及静音偏好按站点和用户隔离", asy
 	assert.deepEqual(shown[0], { title: "小雨", body: "晚安", roomKind: "dm", roomId: 6,
 		tag: "edgechat:dm:6", messageId: 22, avatarUrl: "/files/avatar.png" });
 	settings.toggleRoomMuted(room);
-	assert.deepEqual(changes.at(-1), [7, true, ["dm:6"]]);
+	assert.deepEqual(changes.at(-1), [7, true, ["dm:6"], []]);
 	assert.equal(settings.notifyRoom(event), false);
 	assert.equal(useBrowserNotifications({ ...options, userId: 8 }).notificationsEnabled.value, false);
 	const other = { ...nativeNotifications, origin: "https://b.example" };
 	assert.equal(useBrowserNotifications({ ...options, nativeNotifications: other }).notificationsEnabled.value, false);
 	await settings.toggleNotifications();
-	assert.deepEqual(changes.at(-1), [7, false, ["dm:6"]]);
+	assert.deepEqual(changes.at(-1), [7, false, ["dm:6"], []]);
+});
+
+test("群聊通知保留旧的仅 @ 和回复偏好，免打扰也拦截 @ 和回复，按设备站点和账号同步", async () => {
+	const storage = createStorage();
+	const changes = [];
+	const shown = [];
+	const nativeNotifications = {
+		origin: "https://a.example",
+		async checkPermission() { return "granted"; },
+		async configure(...args) { changes.push(args); return true; },
+		async showNotification(payload) { shown.push(payload); },
+	};
+	const options = { storage, nativeNotifications, userId: 7, browserWindow: {} };
+	const publicRoom = { kind: "public", id: 6 };
+	const privateRoom = { kind: "private", id: 9 };
+	const mention = { room: publicRoom, mentionsMe: true };
+	const reply = { room: publicRoom, replyToMe: true };
+	storage.setItem("edgechat:browser-notifications:7:https://a.example", JSON.stringify({
+		enabled: true, mutedRooms: ["dm:2", "public:6"],
+	}));
+	const prefs = useBrowserNotifications(options);
+	assert.deepEqual(changes.at(-1), [7, true, ["dm:2", "public:6"], []]);
+	assert.equal(prefs.roomNotificationMode(publicRoom), "mentions");
+	assert.equal(prefs.notifyRoom(publicRoom), false);
+	assert.equal(prefs.notifyRoom(mention), true);
+	assert.equal(prefs.notifyRoom(reply), true);
+	assert.deepEqual(shown.map(n => n.attention), [true, true]);
+	assert.equal(prefs.roomNotificationMode(privateRoom), "all");
+	assert.equal(prefs.notifyRoom(privateRoom), true);
+
+	await prefs.setRoomNotificationMode(publicRoom, "none");
+	await prefs.setRoomNotificationMode(privateRoom, "mentions");
+	assert.deepEqual(changes.at(-1), [7, true, ["dm:2", "private:9"], ["public:6"]]);
+	const restored = useBrowserNotifications(options);
+	assert.deepEqual(changes.at(-1), [7, true, ["dm:2", "private:9"], ["public:6"]]);
+	assert.equal(restored.roomNotificationMode(publicRoom), "none");
+	assert.equal(restored.shouldNotifyRoom(mention), false);
+	assert.equal(restored.notifyRoom(reply), false);
+	assert.equal(restored.notifyRoom(publicRoom), false);
+	assert.equal(restored.notifyRoom(privateRoom), false);
+	assert.equal(restored.notifyRoom({ room: privateRoom, replyToMe: true }), true);
+	assert.equal(useBrowserNotifications({ ...options, userId: 8 }).roomNotificationMode(publicRoom), "all");
+	const otherSite = { ...nativeNotifications, origin: "https://b.example" };
+	assert.equal(useBrowserNotifications({ ...options, nativeNotifications: otherSite }).roomNotificationMode(publicRoom), "all");
+
+	await restored.setRoomNotificationMode(publicRoom, "all");
+	assert.equal(restored.notifyRoom(publicRoom), true);
+	assert.equal(restored.notifyRoom(mention), true);
+	assert.equal(restored.notifyRoom(reply), true);
+	assert.deepEqual(changes.at(-1), [7, true, ["dm:2", "private:9"], []]);
 });
 
 test("Capacitor 通知复用会话偏好并交给原生插件展示", async () => {
@@ -307,6 +357,8 @@ test("Capacitor 通知复用会话偏好并交给原生插件展示", async () =
 			tag: "edgechat:private:6",
 			roomKind: "private",
 			roomId: 6,
+			attention: false,
+			groupPreviewText: "Alice: 构建完成",
 		},
 	]);
 });

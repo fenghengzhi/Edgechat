@@ -5,10 +5,14 @@ import { pushConfig, pushSubscriptionStatus, removePushSubscription, savePushSub
   saveHuaweiSubscription, removeHuaweiSubscription } from '../web-push.js';
 
 export function registerWebPushRoutes(app) {
+  const limit = maxSize => bodyLimit({ maxSize, onError: () => { throw new ApiError('推送订阅数据过大', 413); } });
+  const standardLimit = limit(24 * 1024);
+  // Room preferences, up to 1024 group overrides plus the existing DM mutes.
+  const huaweiLimit = limit(64 * 1024);
   app.use('/api/push/*', async (c, next) => {
     c.header('Cache-Control', 'private, no-store');
-    await next();
-  }, bodyLimit({ maxSize: 24 * 1024, onError: () => { throw new ApiError('推送订阅数据过大', 413); } }));
+    return c.req.path === '/api/push/huawei/subscription' ? huaweiLimit(c, next) : standardLimit(c, next);
+  });
 
   app.get('/api/push/config', c => {
     const vapid = pushConfig(c.env);

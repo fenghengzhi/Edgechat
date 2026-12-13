@@ -14,12 +14,19 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val groupKey = Regex("(public|private):[1-9][0-9]*")
+
+internal fun JSONArray?.roomKeys(): Set<String> =
+    if (this == null) emptySet() else (0 until length()).mapNotNull { optString(it) }.toSet()
+
 data class HuaweiSubscription(
     val instance: String = UUID.randomUUID().toString(),
     val preview: Boolean = false,
     val token: String = "",
     // A POST may commit on the server even if its response never arrives.
     val pendingToken: String = "",
+    // Existing consent to DM previews does not cover group names or text.
+    val groupPreview: Boolean = false,
 ) {
     val registered get() = token.isNotBlank()
     val latestToken get() = pendingToken.ifBlank { token }
@@ -35,6 +42,7 @@ data class InboxSession(
     val pushInstance: String = "",
     val endpoint: String = "",
     val huawei: HuaweiSubscription? = null,
+    val silentRooms: Set<String> = emptySet(),
 ) {
     init {
         val url = origin.toHttpUrl()
@@ -43,6 +51,20 @@ data class InboxSession(
     }
 
     fun muted(kind: String, id: Int) = "$kind:$id" in mutedRooms
+
+    fun canPreview(kind: String) = if (kind == "dm") huawei?.preview != false else huawei?.groupPreview != false
+
+    fun acceptsMessage(kind: String, id: Int, attention: Boolean) = id > 0 && when (kind) {
+        "dm" -> !muted(kind, id)
+        // A muted group in earlier versions still allowed mentions and replies.
+        "public", "private" -> "$kind:$id" !in silentRooms && (attention || !muted(kind, id))
+        else -> false
+    }
+
+    fun groupModes(): Map<String, String> = buildMap {
+        for (key in mutedRooms) if (groupKey.matches(key)) put(key, "mentions")
+        for (key in silentRooms) if (groupKey.matches(key)) put(key, "none")
+    }
 
     override fun toString() = "InboxSession(userId=$userId)"
 }
@@ -72,10 +94,11 @@ internal object InboxStorage {
         }
         val payload = JSONObject().put("origin", session.origin).put("user", session.userId)
             .put("token", session.token).put("muted", JSONArray(session.mutedRooms))
+            .put("silentRooms", JSONArray(session.silentRooms))
             .put("key", session.key).put("instance", session.pushInstance).put("endpoint", session.endpoint)
         session.huawei?.let {
             payload.put("huawei", JSONObject().put("instance", it.instance).put("token", it.token)
-                .put("pendingToken", it.pendingToken).put("preview", it.preview))
+                .put("pendingToken", it.pendingToken).put("preview", it.preview).put("groupPreview", it.groupPreview))
         }
         val cipher = Cipher.getInstance(CIPHER)
         cipher.init(Cipher.ENCRYPT_MODE, secret())
@@ -90,13 +113,12 @@ internal object InboxStorage {
             val cipher = Cipher.getInstance(CIPHER)
             cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, bytes, 0, 12))
             val json = JSONObject(String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8))
-            val muted = json.getJSONArray("muted")
             InboxSession(json.getString("origin"), json.getInt("user"), json.getString("token"),
-                (0 until muted.length()).map { muted.getString(it) }.toSet(), json.getString("key"),
+                json.getJSONArray("muted").roomKeys(), json.getString("key"),
                 json.optString("instance"), json.optString("endpoint"), json.optJSONObject("huawei")?.let {
                     HuaweiSubscription(it.getString("instance"), it.optBoolean("preview"), it.optString("token"),
-                        it.optString("pendingToken"))
-                })
+                        it.optString("pendingToken"), groupPreview = it.optBoolean("groupPreview"))
+                }, silentRooms = json.optJSONArray("silentRooms").roomKeys())
         }.getOrNull()
     }
 }

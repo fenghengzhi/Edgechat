@@ -26,6 +26,7 @@ internal object HuaweiPush {
     private var configTime = 0L
     private var configured = false
     private var lastError = ""
+    private var pendingRefreshKey = ""
     @Volatile private var restoredKey = ""
 
     fun restored(key: String) = key == restoredKey
@@ -62,7 +63,8 @@ internal object HuaweiPush {
         return configured
     }
 
-    fun settings(context: Context, enabled: Boolean?, preview: Boolean?, done: (JSObject) -> Unit) {
+    fun settings(context: Context, enabled: Boolean?, preview: Boolean?, groupPreview: Boolean? = null,
+                 done: (JSObject) -> Unit) {
         tasks.execute {
             val available = available(context)
             val source = NativeInbox.session(context)
@@ -84,18 +86,21 @@ internal object HuaweiPush {
                 if (available && source != null) {
                     ready = if (enabled == false) configured && configKey == source.key
                         else configured(context, source, enabled == true)
-                    if (enabled == true || (enabled == null && preview != null && source.huawei != null)) {
+                    val changingPreview = preview != null || groupPreview != null
+                    if (enabled == true || (enabled == null && changingPreview && source.huawei != null)) {
                         when {
                             !ready -> lastError = "configuration"
                             !NotificationManagerCompat.from(context).areNotificationsEnabled() -> lastError = "notifications"
                             else -> {
                                 // Persist the instance before getToken. Some versions return
                                 // an empty token now and deliver onNewToken asynchronously.
-                                val binding = source.huawei ?: HuaweiSubscription(preview = preview == true)
+                                val binding = source.huawei ?: HuaweiSubscription(preview = preview == true,
+                                    groupPreview = groupPreview == true)
                                 val login = NativeInbox.setHuawei(context, source, binding)
                                 if (login != null) {
                                     restoredKey = login.key
-                                    register(context, login, binding.latestToken, preview ?: binding.preview)
+                                    register(context, login, binding.latestToken, preview ?: binding.preview,
+                                        groupPreview ?: binding.groupPreview)
                                 }
                             }
                         }
@@ -109,6 +114,7 @@ internal object HuaweiPush {
             done(JSObject().put("available", available).put("configured", ready && login != null)
                 .put("requested", binding != null).put("registered", binding?.registered == true)
                 .put("preview", binding?.preview == true)
+                .put("groupPreview", binding?.groupPreview == true)
                 .put("error", if (login != null && (binding != null || enabled == true)) lastError else ""))
         }
     }
@@ -119,8 +125,10 @@ internal object HuaweiPush {
         tasks.execute {
             val login = active(app, source) ?: return@execute
             val binding = login.huawei ?: return@execute
+            val retry = pendingRefreshKey == login.key
+            pendingRefreshKey = login.key
             try {
-                if (!available(app) || !configured(app, login, restore)) {
+                if (!available(app) || !configured(app, login, restore || retry)) {
                     lastError = "configuration"
                     return@execute
                 }
@@ -129,6 +137,16 @@ internal object HuaweiPush {
             } catch (_: Exception) {
                 lastError = "network"
             }
+        }
+    }
+
+    // A preference may have changed without connectivity. Check on the same
+    // queue as registration so an in-flight POST can finish before retrying.
+    fun onConnected(context: Context, key: String) {
+        val app = context.applicationContext
+        tasks.execute {
+            val login = NativeInbox.session(app)?.takeIf { it.key == key && it.huawei != null } ?: return@execute
+            if (!restored(key) || pendingRefreshKey == key) refresh(app, login, !restored(key))
         }
     }
 
@@ -144,7 +162,7 @@ internal object HuaweiPush {
             val binding = login.huawei ?: return@execute
             if (token.isBlank()) {
                 lastError = "token"
-            } else if (token != binding.token || binding.pendingToken.isNotEmpty()) {
+            } else if (token != binding.token || binding.pendingToken.isNotEmpty() || pendingRefreshKey == login.key) {
                 try {
                     if (configured(context, login, false)) register(context, login, token, binding.preview)
                 } catch (_: Exception) {
@@ -154,7 +172,8 @@ internal object HuaweiPush {
         }
     }
 
-    private fun register(context: Context, login: InboxSession, suppliedToken: String, preview: Boolean) {
+    private fun register(context: Context, login: InboxSession, suppliedToken: String, preview: Boolean,
+                         groupPreview: Boolean = login.huawei?.groupPreview == true) {
         val binding = login.huawei ?: return
         lastError = ""
         InboxNotifications.channels(context)
@@ -174,17 +193,23 @@ internal object HuaweiPush {
         }
         val pending = binding.copy(pendingToken = token.takeUnless { it == binding.token }.orEmpty())
         val source = NativeInbox.setHuawei(context, login, pending) ?: return
-        val muted = login.mutedRooms.filter { it.startsWith("dm:") }
+        val muted = source.mutedRooms.filter { it.startsWith("dm:") }
             .mapNotNull { it.substringAfter(':').toIntOrNull() }.take(1024)
         val data = JSONObject().put("appId", context.getString(R.string.huawei_app_id))
             .put("token", token).put("instance", binding.instance)
-            .put("mutedDmRoomIds", JSONArray(muted)).put("preview", preview)
+            .put("mutedDmRoomIds", JSONArray(muted)).put("preview", preview).put("groupPreview", groupPreview)
+        // An empty map enables all groups. Never truncate a silence list:
+        // omitting this field disables group delivery while preserving DMs.
+        val modes = source.groupModes()
+        if (modes.size <= 1024) data.put("groupModes", JSONObject(modes))
         if (binding.registered && token != binding.token) data.put("previousToken", binding.token)
         if (request(login, SUBSCRIPTION, "POST", data) == null) {
             lastError = "registration"
             return
         }
-        val registered = binding.copy(token = token, preview = preview, pendingToken = "")
+        val registered = binding.copy(token = token, preview = preview, groupPreview = groupPreview, pendingToken = "")
+        pendingRefreshKey = ""
+        if (modes.size > 1024) lastError = "registration"
         if (NativeInbox.setHuawei(context, source, registered) == null) unsubscribe(login, registered)
     }
 

@@ -171,7 +171,7 @@ internal object InboxNotifications {
             // Never resurrect a dismissed message or overwrite a newer message from this room.
             synchronized(NativeInbox) {
                 val current = NativeInbox.session(app) ?: return@execute
-                if (current.key != login.key || (kind == "dm" && current.huawei?.preview == false)) return@execute
+                if (current.key != login.key || !current.canPreview(kind)) return@execute
                 val active = app.getSystemService(NotificationManager::class.java).activeNotifications
                 if (active.any { it.tag == tag && it.notification.extras.getString("edgechatVersion") == version }) {
                     manager.notify(tag, NOTIFICATION_ID, builder.setOnlyAlertOnce(true).setLargeIcon(icon).build())

@@ -36,12 +36,13 @@ class AndroidNotificationTest {
     }
 
     @Test
-    fun huaweiAcknowledgesOnlyHandledPrivateEventsAndRespectsPreviewConsent() {
+    fun huaweiAcknowledgesOnlyHandledEventsAndRespectsPreviewConsent() {
         assumeTrue(NativeInbox.session(context) == null)
         if (Build.VERSION.SDK_INT >= 33) {
             instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
         }
-        val login = InboxSession("https://127.0.0.1:1", 123, "test-session", setOf("dm:2"))
+        val login = InboxSession("https://127.0.0.1:1", 123, "test-session", setOf("dm:2", "public:7", "private:8"),
+            silentRooms = setOf("private:10"))
         val binding = HuaweiSubscription(token = "test-huawei-token")
         val id = UUID.randomUUID().toString()
         val wasResumed = NativeInbox.resumed
@@ -65,11 +66,25 @@ class AndroidNotificationTest {
             NativeInbox.setHuawei(context, login, binding)
             assertNull(NativeInbox.receive(context, login.copy(key = "stale"), dm(6)))
             assertNull(NativeInbox.receive(context, login, dm(2)))
-            assertNull(NativeInbox.receive(context, login, dm(3, "public")))
+            assertEquals(3, ack(dm(3, "public")).getInt("roomId"))
+            assertNull(NativeInbox.receive(context, login, dm(7, "public")))
+            assertEquals(7, ack(dm(7, "public").put("mentionsMe", true)).getInt("roomId"))
+            assertNull(NativeInbox.receive(context, login, dm(8, "private")))
+            assertEquals(8, ack(dm(8, "private").put("replyToMe", true)).getInt("roomId"))
+            assertNull(NativeInbox.receive(context, login, dm(10, "private").put("mentionsMe", true)))
+            assertNull(NativeInbox.receive(context, login, dm(10, "private").put("replyToMe", true)))
+            assertEquals(login.silentRooms, InboxStorage.load(context)?.silentRooms)
             assertEquals(4, ack(dm(4)).getInt("roomId"))
             assertNull(find("edgechat:dm:4"))
             NativeInbox.resumed = false
             NativeInbox.chatOpen = false
+            val group = dm(11, "private").put("mentionsMe", true)
+            group.getJSONObject("room").put("name", "Friends")
+            assertEquals(11, ack(group).getInt("roomId"))
+            val hidden = awaitNotification("edgechat:private:11")!!
+            assertEquals("EdgeChat", hidden.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals(context.getString(R.string.group_message),
+                hidden.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
             val message = ack(dm(5))
             assertEquals(5, message.getInt("roomId"))
             assertEquals(90L, message.getLong("messageId"))
@@ -94,6 +109,14 @@ class AndroidNotificationTest {
             val revealed = awaitNotification("edgechat:dm:6")!!
             assertEquals("Alex", revealed.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
             assertEquals("Hello", revealed.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            NativeInbox.setHuawei(context, NativeInbox.session(context)!!, binding.copy(groupPreview = true))
+            assertEquals(true, InboxStorage.load(context)?.huawei?.groupPreview)
+            val ordinary = dm(12, "public")
+            ordinary.getJSONObject("room").put("name", "Friends")
+            assertEquals(12, ack(ordinary).getInt("roomId"))
+            val visible = awaitNotification("edgechat:public:12")!!
+            assertEquals("Friends", visible.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals("Alex：Hello", visible.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
         } finally {
             NativeInbox.resumed = wasResumed
             NativeInbox.chatOpen = wasOpen

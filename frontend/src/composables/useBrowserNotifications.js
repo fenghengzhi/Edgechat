@@ -1,4 +1,5 @@
 import { computed, ref } from "vue";
+import { isGroupChannelKind } from "../../../shared/group-channel.ts";
 import { getNativeNotificationBridge } from "../capacitor-platform.ts";
 import { t } from "../i18n.js";
 import { messageMarkdownToPlainText } from "../message-markdown.ts";
@@ -13,7 +14,7 @@ export function browserNotificationRoomKey(room) {
 function loadPreferences(storage, storageKey) {
 	const raw = storage?.getItem(storageKey);
 	if (!raw) {
-		return { enabled: false, mutedRooms: [] };
+		return { enabled: false, mutedRooms: [], silentRooms: [] };
 	}
 
 	try {
@@ -21,9 +22,10 @@ function loadPreferences(storage, storageKey) {
 		return {
 			enabled: value.enabled === true,
 			mutedRooms: Array.isArray(value.mutedRooms) ? value.mutedRooms : [],
+			silentRooms: Array.isArray(value.silentRooms) ? value.silentRooms : [],
 		};
 	} catch {
-		return { enabled: false, mutedRooms: [] };
+		return { enabled: false, mutedRooms: [], silentRooms: [] };
 	}
 }
 
@@ -62,12 +64,15 @@ export function useBrowserNotifications(options = {}) {
 			(Boolean(nativeNotifications) || permission.value === "granted"),
 	);
 	const mutedRoomKeys = ref(new Set(savedPreferences.mutedRooms));
+	const silentRoomKeys = ref(new Set(savedPreferences.silentRooms));
 	const backgroundError = ref(false);
 
 	async function configureNative() {
 		if (!nativeNotifications?.configure) return;
 		try {
-			const active = await nativeNotifications.configure(options.userId, enabled.value, [...mutedRoomKeys.value]);
+			const active = await nativeNotifications.configure(
+				options.userId, enabled.value, [...mutedRoomKeys.value], [...silentRoomKeys.value],
+			);
 			backgroundError.value = enabled.value && !active;
 		} catch {
 			backgroundError.value = true;
@@ -76,12 +81,13 @@ export function useBrowserNotifications(options = {}) {
 
 	if (enabled.value && nativeNotifications) void configureNative();
 
-	function persistPreferences() {
+	function persistPreferences(muted = mutedRoomKeys.value, silent = silentRoomKeys.value) {
 		storage?.setItem(
 			storageKey,
 			JSON.stringify({
 				enabled: enabled.value,
-				mutedRooms: [...mutedRoomKeys.value],
+				mutedRooms: [...muted],
+				silentRooms: [...silent],
 			}),
 		);
 	}
@@ -155,31 +161,47 @@ export function useBrowserNotifications(options = {}) {
 		return notificationActionLabel.value;
 	}
 
+	function roomNotificationMode(room) {
+		if (!room) return "all";
+		const key = browserNotificationRoomKey(room);
+		if (silentRoomKeys.value.has(key)) return "none";
+		// Existing group mutes have always allowed mentions and replies.
+		if (mutedRoomKeys.value.has(key)) return room.kind === "dm" ? "none" : "mentions";
+		return "all";
+	}
+
 	function isRoomMuted(room) {
-		return mutedRoomKeys.value.has(browserNotificationRoomKey(room));
+		return roomNotificationMode(room) === "none";
+	}
+
+	function setRoomNotificationMode(room, mode) {
+		const group = isGroupChannelKind(room?.kind);
+		if (!group && room?.kind !== "dm") return;
+		if (mode !== "all" && mode !== "none" && !(group && mode === "mentions")) return;
+		const key = browserNotificationRoomKey(room);
+		const muted = new Set(mutedRoomKeys.value);
+		const silent = new Set(silentRoomKeys.value);
+		muted.delete(key);
+		silent.delete(key);
+		if (mode === "mentions" || (!group && mode === "none")) muted.add(key);
+		if (group && mode === "none") silent.add(key);
+		persistPreferences(muted, silent);
+		mutedRoomKeys.value = muted;
+		silentRoomKeys.value = silent;
+		options.onRoomMuteChanged?.(room);
+		if (enabled.value) return configureNative();
 	}
 
 	function toggleRoomMuted(room) {
-		const key = browserNotificationRoomKey(room);
-		if (!key) return false;
-
-		const nextMutedRooms = new Set(mutedRoomKeys.value);
-		if (nextMutedRooms.has(key)) {
-			nextMutedRooms.delete(key);
-		} else {
-			nextMutedRooms.add(key);
-		}
-		mutedRoomKeys.value = nextMutedRooms;
-		persistPreferences();
-		if (enabled.value) void configureNative();
-		options.onRoomMuteChanged?.(room);
-		return nextMutedRooms.has(key);
+		if (!room) return false;
+		const mute = roomNotificationMode(room) === "all";
+		void setRoomNotificationMode(room, mute ? (room.kind === "dm" ? "none" : "mentions") : "all");
+		return mute;
 	}
 
 	function shouldNotifyRoom(event) {
-		const room = event?.room || event;
-		const needsAttention = Boolean(event?.mentionsMe || event?.replyToMe);
-		return !isRoomMuted(room) || needsAttention;
+		const mode = roomNotificationMode(event?.room || event);
+		return mode === "all" || (mode === "mentions" && Boolean(event?.mentionsMe || event?.replyToMe));
 	}
 
 	function notifyRoom(event) {
@@ -198,6 +220,9 @@ export function useBrowserNotifications(options = {}) {
 		const direct = room.kind === "dm";
 		const senderName = event?.sender?.displayName || event?.sender?.username || "";
 		const roomName = room.name || "EdgeChat";
+		const groupPreviewText = !direct && (needsAttention || nativeNotifications)
+			? [senderName, messageMarkdownToPlainText(event.contentPreview || "")].filter(Boolean).join(": ")
+			: "";
 		let title = roomName;
 		let body = t(room.kind === "dm" ? "notifications.directMessage" : "notifications.groupMessage");
 		if (direct) {
@@ -210,8 +235,7 @@ export function useBrowserNotifications(options = {}) {
 			body = t(event.media === "video" ? "call.video" : "call.voice");
 		} else if (needsAttention) {
 			title = t(event.replyToMe ? "notifications.repliedTitle" : "notifications.mentionedTitle", { room: roomName });
-			const preview = messageMarkdownToPlainText(event.contentPreview || "");
-			body = [senderName, preview].filter(Boolean).join(": ") ||
+			body = groupPreviewText ||
 				t(event.replyToMe ? "notifications.repliedBody" : "notifications.mentionedBody");
 		}
 
@@ -222,6 +246,9 @@ export function useBrowserNotifications(options = {}) {
 				tag: `edgechat:${browserNotificationRoomKey(room)}`,
 				roomKind: room.kind,
 				roomId: Number(room.id),
+				...(!direct && { attention: needsAttention }),
+				// Only the native bridge knows whether this device opted in to group previews.
+				...(groupPreviewText && { groupPreviewText }),
 				...(event.messageId && { messageId: Number(event.messageId) }),
 				...(direct && event.sender?.kind === "local" && event.sender.avatarUrl?.startsWith("/files/") &&
 					{ avatarUrl: event.sender.avatarUrl }),
@@ -289,6 +316,8 @@ export function useBrowserNotifications(options = {}) {
 		notificationToggleDisabled,
 		syncNotificationPermission: syncPermission,
 		toggleNotifications,
+		roomNotificationMode,
+		setRoomNotificationMode,
 		isRoomMuted,
 		toggleRoomMuted,
 		shouldNotifyRoom,

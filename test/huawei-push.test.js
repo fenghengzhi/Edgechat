@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import initSqlJs from 'sql.js';
 import worker from '../worker/src/index.js';
-import { notifyDmDevices } from '../worker/src/web-push.js';
+import { notifyDmDevices, notifyGroupDevices } from '../worker/src/web-push.js';
+import { ChannelRoom } from '../worker/src/do/ChannelRoom.js';
+import { submitRoomMessageIdempotent } from '../worker/src/message-submission.js';
 import { createD1Adapter, createKvAdapter } from './support/d1.js';
 
 const SQL = await initSqlJs();
@@ -48,15 +50,18 @@ function fixture(t) {
   const unregister = async (device, login = receiver) => (await request(registrationPath, login, device, 'DELETE')).status;
   const rows = async () => (await env.DB.prepare('SELECT * FROM web_push_subscriptions').all()).results;
   const calls = [];
-  const deliver = (event = message, handler = url => url === oauth ? credential('provider-oauth') : success(), userId = 1) =>
-    notifyDmDevices(env, userId, event, (url, init) => {
-      calls.push({ url, ...init });
-      return handler(url, init);
-    });
+  const provider = url => url === oauth ? credential('provider-oauth') : success();
+  const record = handler => (url, init) => {
+    calls.push({ url, ...init });
+    return handler(url, init);
+  };
+  const send = record(provider);
+  const deliver = (event = message, handler = provider, userId = 1) =>
+    notifyDmDevices(env, userId, event, record(handler));
   const sent = () => calls.filter(entry => entry.url === push).map(entry => JSON.parse(entry.body).message);
   const warnings = t.mock.method(console, 'warn', () => {});
   const errors = t.mock.method(console, 'error', () => {});
-  return { env, db, request, register, unregister, sender, receiver, other, second, rows, calls, deliver, sent, warnings, errors };
+  return { env, db, request, register, unregister, sender, receiver, other, second, rows, calls, deliver, send, sent, warnings, errors };
 }
 
 test('Huawei push requires an authenticated app matching the configured provider, with no credential disclosure', async t => {
@@ -68,7 +73,9 @@ test('Huawei push requires an authenticated app matching the configured provider
   assert.deepEqual(await response.json(), { enabled: true, appId });
   const d = device();
   for (const params of [{ appId: 'wrong' }, { instance: 'not-an-instance' }, { token: '\n' + d.token },
-    { mutedDmRoomIds: ['10'] }, { preview: 'true' }]) {
+    { mutedDmRoomIds: ['10'] }, { preview: 'true' }, { groupPreview: 1 }, { groupModes: [] }, { groupModes: null },
+    { groupModes: { 'dm:10': 'none' } }, { groupModes: { 'private:0': 'all' } },
+    { groupModes: { 'public:1': 'malformed' } }, { groupModes: { 'private:9007199254740992': 'mentions' } }]) {
     assert.equal(await f.register({ ...d, ...params }), 400);
   }
   assert.equal(await f.register(d), 200);
@@ -320,4 +327,137 @@ test('only the expiring deployment challenge can verify OAuth and the health res
   assert.equal(await verifyHuaweiDeployment(f.env, challenge, send), undefined);
   assert.equal(send.mock.calls.length, 1);
   assert.deepEqual(await (await f.request('/api/health', '')).json(), { ok: true });
+});
+
+test('group overrides and DM mutes fit together and invalid updates leave the previous subscription intact', async t => {
+  const f = fixture(t);
+  const ids = Array.from({ length: 1024 }, (_, i) => 1000000000 + i);
+  const groupModes = Object.fromEntries(ids.map(id => [`private:${id}`, 'mentions']));
+  const d = { ...device(), groupModes, mutedDmRoomIds: ids };
+  assert.equal(await f.register(d), 200);
+  const stored = await f.rows();
+  assert.doesNotMatch(stored[0].subscription, /private:|mentions/);
+  assert.equal(await f.register({ ...d, groupModes: { ...groupModes, 'public:1': 'none' } }), 400);
+  assert.deepEqual(await f.rows(), stored);
+});
+
+test('committed group messages route per device, with verified mentions, replies and private previews', async t => {
+  const f = fixture(t);
+  f.env.HUAWEI_PUSH_CATEGORIES = 'IM,VOIP';
+  const room = { id: 1, kind: 'public', name: 'general' };
+  const all = device(), attention = device(), none = device();
+  assert.equal(await f.register({ ...all, groupModes: {}, preview: true }), 200);
+  assert.equal(await f.register({ ...attention, groupModes: { 'public:1': 'mentions' }, groupPreview: true }, f.second), 200);
+  assert.equal(await f.register({ ...none, groupModes: { 'public:1': 'none' } }), 200);
+  assert.equal(await f.register({ ...device(), groupModes: {} }, f.sender), 200);
+  assert.equal(await f.register(device(), f.other), 200); // Legacy APK
+  f.env.WEB_PUSH_VAPID_JWK = JSON.stringify(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' }));
+  f.env.WEB_PUSH_SUBJECT = 'https://chat.example';
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/example';
+  assert.equal((await f.request('/api/push/subscription', f.receiver, { endpoint, keys: {
+    p256dh: createECDH('prime256v1').generateKeys().toString('base64url'), auth: randomBytes(16).toString('base64url'),
+  } })).status, 200);
+  const pending = [];
+  const channel = new ChannelRoom({ getWebSockets: () => [], waitUntil: task => pending.push(task) }, f.env);
+  f.env.USER_INBOX = { idFromName: name => name, get: () => ({ fetch: () => Response.json({ handled: false }) }) };
+  t.mock.method(globalThis, 'fetch', f.send);
+  const commit = (userId, payload) => submitRoomMessageIdempotent(f.env, { room, principal: { userId } }, payload);
+  const post = async payload => {
+    const result = await commit(1, payload);
+    const before = f.sent().length;
+    channel.runMessageProjections(room, result.message, result.replyToSenderId);
+    await Promise.all(pending.splice(0));
+    return f.sent().slice(before);
+  };
+  const target = await commit(2, { content: '原消息' });
+  const normal = await post({ content: '普通群消息 @third', mentionUserIds: [2, 3] });
+  assert.deepEqual(normal.map(p => p.token[0]), [all.token]);
+  assert.equal(normal[0].android.category, 'IM');
+  assert.equal(normal[0].android.notification.body, '收到一条新群消息');
+  assert.equal(normal[0].android.notification.tag, 'edgechat:public:1');
+  assert.doesNotMatch(JSON.stringify(normal), /普通群消息|third|小林|general/);
+  assert.deepEqual(JSON.parse(normal[0].data), { instance: all.instance, recipientId: '2', type: 'message',
+    roomId: '1', roomKind: 'public', messageId: String(target.message.id + 1), attention: '0' });
+  for (const payload of [
+    { content: '@recipient **查看**', mentionUserIds: [2] },
+    { content: '已查看', replyMessageId: target.message.id },
+    { content: '@recipient 查看', mentionUserIds: [2], replyMessageId: target.message.id },
+  ]) {
+    const packets = await post(payload);
+    assert.deepEqual(packets.map(p => p.token[0]).sort(), [all.token, attention.token].sort());
+    const visible = packets.find(p => p.token[0] === attention.token);
+    assert.equal(JSON.parse(visible.data).attention, '1');
+    assert.equal(visible.android.notification.title, 'general');
+    assert.equal(visible.android.notification.body, '小林：' + payload.content.replaceAll('**', ''));
+  }
+  assert.ok(f.calls.every(c => c.url === oauth || c.url === push));
+  assert.equal(f.warnings.mock.calls.length, 0);
+});
+
+test('private groups recheck access, changes of mode, external replies and native receipts', async t => {
+  const f = fixture(t);
+  const room = { id: 11, kind: 'private' };
+  const msg = { id: 83, content: '', attachment: { type: 'image/png' } };
+  f.db.run(`INSERT INTO channels(id,name,kind) VALUES(11,'小群','private');
+    INSERT INTO channel_members(channel_id,user_id) VALUES(11,1),(11,2);
+    INSERT INTO messages(id,channel_id,sender_id) VALUES(83,11,1);
+    INSERT INTO messages(id,channel_id,sender_kind,external_sender_id,external_sender_name,reply_to_sender_id)
+      VALUES(84,11,'external','2','桥接用户',2)`);
+  const d = { ...device(), groupPreview: true, groupModes: { 'public:1': 'none', 'private:11': 'mentions' } };
+  assert.equal(await f.register(d), 200);
+  assert.equal(await f.register({ ...device(), groupModes: {} }, f.other), 200); // not a member
+  const post = (event = msg) => notifyGroupDevices(f.env, room, event, f.send);
+  await post();
+  assert.equal(f.sent().length, 0);
+  await post({ id: 84, content: '外部回复' });
+  assert.deepEqual(f.sent().map(p => p.token[0]), [d.token]);
+  assert.equal(f.sent()[0].android.notification.body, '桥接用户：外部回复');
+  assert.equal(JSON.parse(f.sent()[0].data).roomKind, 'private');
+  assert.equal(await f.register({ ...d, groupModes: { 'private:11': 'none' } }), 200);
+  await post({ id: 84, content: '静音' });
+  assert.equal(await f.register({ ...d, groupModes: { 'private:11': 'all' } }), 200);
+  await post();
+  assert.equal(f.sent()[1].android.notification.body, '小林：图片');
+  f.env.USER_INBOX = { idFromName: name => name, get: () => ({ fetch: (_url, init) => {
+    const event = JSON.parse(init.body);
+    return Response.json({ handled: event.roomId === 11 && event.messageId === 83 && event.instance === d.instance });
+  } }) };
+  await post();
+  delete f.env.USER_INBOX;
+  for (const sql of [
+    'INSERT INTO user_blocks(blocker_id, blocked_id) VALUES (2,1)',
+    'DELETE FROM user_blocks; UPDATE users SET is_disabled=1 WHERE id=2',
+    'UPDATE users SET is_disabled=0; UPDATE messages SET deleted_at=CURRENT_TIMESTAMP WHERE id=83',
+    'UPDATE messages SET deleted_at=NULL; DELETE FROM channel_members WHERE user_id=2 AND channel_id=11',
+    'INSERT INTO channel_members(channel_id,user_id) VALUES(11,2); UPDATE users SET session_version=1 WHERE id=2',
+    'UPDATE users SET session_version=0; UPDATE web_push_subscriptions SET valid_until=0',
+  ]) {
+    f.db.run(sql);
+    await post();
+  }
+  assert.equal(f.sent().length, 2);
+  assert.equal(f.warnings.mock.calls.length, 0);
+});
+
+test('group delivery paginates across users, shares authorization and isolates provider failures', async t => {
+  const f = fixture(t);
+  f.db.run('INSERT INTO messages(id,channel_id,sender_id) VALUES(5,1,1)');
+  const tokens = [];
+  for (let userId = 4; userId <= 36; userId++) {
+    const login = randomUUID();
+    f.db.run("INSERT INTO users(id,username,display_name,password_hash,password_salt) VALUES(?,?,?,'h','s')",
+      [userId, 'member' + userId, '成员' + userId]);
+    f.env.SESSIONS.values.set(login, JSON.stringify({ userId, token: login, sessionVersion: 0 }));
+    const d = device();
+    assert.equal(await f.register({ ...d, groupModes: {} }, login), 200);
+    tokens.push(d.token);
+  }
+  await notifyGroupDevices(f.env, { id: 1, kind: 'public' }, { id: 5, content: '群消息' }, (url, init) => {
+    const response = f.send(url, init);
+    if (url === push && JSON.parse(init.body).message.token[0] === tokens[0]) throw new Error(tokens[0]);
+    return response;
+  });
+  assert.equal(f.calls.filter(c => c.url === oauth).length, 1);
+  assert.deepEqual(f.sent().map(p => p.token[0]).sort(), tokens.sort());
+  assert.deepEqual(f.warnings.mock.calls.map(c => c.arguments), [['group_push_delivery_failed']]);
 });

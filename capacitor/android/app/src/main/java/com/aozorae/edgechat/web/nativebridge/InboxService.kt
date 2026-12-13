@@ -220,6 +220,7 @@ class InboxService : Service() {
                     "ready" -> {
                         setConnected(true)
                         attempt = 0
+                        HuaweiPush.onConnected(this@InboxService, account.key)
                         val roomId = event.optInt("pendingRoomId")
                         if (roomId > 0) recoverInvite(account, roomId)
                     }

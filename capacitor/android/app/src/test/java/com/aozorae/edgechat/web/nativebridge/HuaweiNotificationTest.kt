@@ -3,6 +3,7 @@ package com.aozorae.edgechat.web.nativebridge
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HuaweiNotificationTest {
@@ -25,6 +26,44 @@ class HuaweiNotificationTest {
     }
 
     @Test
+    fun groupPreviewsNeedTheirOwnConsent() {
+        assertFalse(binding.groupPreview)
+        val dmOnly = login.copy(huawei = binding.copy(preview = true))
+        val groupOnly = login.copy(huawei = binding.copy(groupPreview = true))
+        assertTrue(dmOnly.canPreview("dm"))
+        assertFalse(groupOnly.canPreview("dm"))
+        for (kind in listOf("public", "private")) {
+            assertFalse(dmOnly.canPreview(kind))
+            assertTrue(groupOnly.canPreview(kind))
+            assertTrue(login.copy(huawei = null).canPreview(kind))
+        }
+    }
+
+    @Test
+    fun mutedGroupsKeepMentionsAndRepliesUnlessSilencedAndNeverOverrideDirectMessageSettings() {
+        assertEquals(emptyMap<String, String>(), login.groupModes())
+        val filtered = login.copy(
+            mutedRooms = setOf("dm:15", "public:18", "private:8", "invalid", "public:0"),
+            silentRooms = setOf("private:8", "public:22", "dm:18"),
+        )
+        assertEquals(mapOf("public:18" to "mentions", "private:8" to "none", "public:22" to "none"),
+            filtered.groupModes())
+        val group = message + mapOf("roomKind" to "public", "attention" to "0")
+        val mention = group + ("attention" to "1")
+        assertEquals(18, HuaweiNotification.room(login, group))
+        assertNull(HuaweiNotification.room(filtered, group))
+        assertEquals(18, HuaweiNotification.room(filtered, mention))
+        assertNull(HuaweiNotification.room(filtered, mention + ("roomId" to "22")))
+        assertNull(HuaweiNotification.room(filtered, mention + mapOf("roomKind" to "private", "roomId" to "8")))
+        assertEquals(18, HuaweiNotification.room(filtered, group + ("roomKind" to "private")))
+        assertEquals(18, HuaweiNotification.room(filtered, message))
+        assertNull(HuaweiNotification.room(filtered, message + mapOf("roomId" to "15", "attention" to "1")))
+        assertNull(HuaweiNotification.room(login, group - "attention"))
+        assertNull(HuaweiNotification.room(login, group + ("attention" to "yes")))
+        assertNull(HuaweiNotification.room(login, group + ("roomKind" to "channel")))
+    }
+
+    @Test
     fun validVoiceAndVideoCallsExpireAndCannotBeReplacedWithAnotherMediaKind() {
         val call = message + mapOf("type" to "call", "callId" to "1f30e745-8a42-4b8c-b68e-971584c8b0cd",
             "expiresAt" to "123000", "media" to "audio")
@@ -33,5 +72,6 @@ class HuaweiNotificationTest {
         assertNull(HuaweiNotification.room(login, call, 123000))
         assertNull(HuaweiNotification.room(login, call + ("media" to "file"), 100000))
         assertNull(HuaweiNotification.room(login, call - "callId", 100000))
+        assertNull(HuaweiNotification.room(login, call + ("roomKind" to "public"), 100000))
     }
 }

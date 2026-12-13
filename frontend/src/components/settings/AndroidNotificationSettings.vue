@@ -25,6 +25,12 @@ const huaweiIssue = computed(() => {
 });
 let timer;
 let disposed = false;
+let retryHuaweiChange;
+
+function retryHuawei() {
+  // Retry the user's actual action, including disabling previews or push itself.
+  return refresh(retryHuaweiChange || { huawei: { enabled: true } });
+}
 
 async function refresh(change = {}, attempts = 0) {
   if (disposed || busy.value) return;
@@ -36,8 +42,10 @@ async function refresh(change = {}, attempts = 0) {
     // The system can still render remote previews after our process exits.
     // Keep the binding and the retry button until the server confirms removal.
     if (change.toggle && notificationsEnabled.value && huawei.value?.requested) {
+      retryHuaweiChange = change;
       huawei.value = await nativeHuaweiPush({ enabled: false });
       if (huawei.value.requested) return;
+      retryHuaweiChange = undefined;
     }
     if (change.toggle) await toggleNotifications();
     else await syncNotificationPermission();
@@ -48,7 +56,9 @@ async function refresh(change = {}, attempts = 0) {
 
     // The native bridge switches providers atomically. Read the other one after the change.
     if (change.ntfy !== undefined) ntfy.value = await nativeOfflinePush(change.ntfy);
+    if (change.huawei) retryHuaweiChange = change;
     huawei.value = await nativeHuaweiPush(change.huawei);
+    if (!huawei.value.error) retryHuaweiChange = undefined;
     if (change.ntfy === undefined) ntfy.value = await nativeOfflinePush();
     if (disposed) return;
 
@@ -102,15 +112,21 @@ onBeforeUnmount(() => {
               @click.prevent="refresh({ huawei: { preview: !huawei.preview } })" />
             {{ t('settings.android.huaweiPreview') }}
           </label>
+          <label>
+            <input id="huawei-group-preview" type="checkbox" :checked="huawei.groupPreview === true"
+              :disabled="busy" aria-describedby="huawei-privacy"
+              @click.prevent="refresh({ huawei: { groupPreview: !huawei.groupPreview } })" />
+            {{ t('settings.android.huaweiGroupPreview') }}
+          </label>
           <p id="huawei-privacy">{{ t('settings.android.huaweiPrivacy') }}</p>
         </template>
         <UiButton v-if="!huawei.requested" :disabled="busy"
-          @click="refresh({ huawei: { enabled: true, preview: false } })">
+          @click="refresh({ huawei: { enabled: true, preview: false, groupPreview: false } })">
           {{ t(ntfy?.requested ? 'settings.android.huaweiSwitch' : 'settings.android.huaweiEnable') }}
         </UiButton>
         <template v-else>
-          <UiButton v-if="huawei.available && (failed || huaweiIssue) && !huawei.registered" :disabled="busy"
-            @click="refresh({ huawei: { enabled: true } })">{{ t('common.retry') }}</UiButton>
+          <UiButton v-if="huawei.available && (failed || huaweiIssue)" :disabled="busy"
+            @click="retryHuawei">{{ t('common.retry') }}</UiButton>
           <UiButton :disabled="busy" @click="refresh({ huawei: { enabled: false } })">
             {{ t('settings.android.huaweiDisable') }}
           </UiButton>
