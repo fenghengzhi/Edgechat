@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import com.aozorae.edgechat.web.MainActivity
 import com.aozorae.edgechat.web.R
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 import okhttp3.Call
@@ -43,6 +44,7 @@ class InboxService : Service() {
     companion object {
         private const val CHANNEL = "edgechat_inbox"
         private const val NOTIFICATION_ID = 0x454349
+        @Volatile private var running: WeakReference<InboxService>? = null
         private val client = OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
@@ -59,6 +61,16 @@ class InboxService : Service() {
                 false
             } catch (_: SecurityException) {
                 false
+            }
+        }
+
+        // Calling stopService between startForegroundService and startForeground
+        // can terminate the app. Pending starts re-read the login themselves.
+        // Serialize shutdown with the service's socket and start ID updates.
+        fun sessionClosed(key: String) {
+            val service = running?.get() ?: return
+            service.worker.post {
+                if (service.session?.key == key) service.stopListening()
             }
         }
     }
@@ -114,6 +126,7 @@ class InboxService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, statusNotification())
+        running = WeakReference(this)
         worker.post {
             latestStart = startId
             val next = NativeInbox.session(this)
@@ -210,12 +223,13 @@ class InboxService : Service() {
                         val roomId = event.optInt("pendingRoomId")
                         if (roomId > 0) recoverInvite(account, roomId)
                     }
-                    "room_message" -> NativeInbox.receive(this@InboxService, account, event)
-                    "call_invite", "call_ended", "call_negotiate" -> {
-                        // Live events supersede a pending snapshot, particularly a late hangup.
-                        pending?.cancel()
-                        pending = null
-                        NativeInbox.receive(this@InboxService, account, event)
+                    "room_message", "call_invite", "call_ended", "call_negotiate" -> {
+                        if (event.optString("type") != "room_message") {
+                            // Live calls supersede a pending snapshot, particularly a late hangup.
+                            pending?.cancel()
+                            pending = null
+                        }
+                        NativeInbox.receive(this@InboxService, account, event)?.let { webSocket.send(it) }
                     }
                 }
             }
@@ -261,6 +275,7 @@ class InboxService : Service() {
     }
 
     override fun onDestroy() {
+        if (running?.get() === this) running = null
         connectivity.unregisterNetworkCallback(networks)
         worker.removeCallbacksAndMessages(null)
         worker.post {

@@ -18,8 +18,11 @@ data class HuaweiSubscription(
     val instance: String = UUID.randomUUID().toString(),
     val preview: Boolean = false,
     val token: String = "",
+    // A POST may commit on the server even if its response never arrives.
+    val pendingToken: String = "",
 ) {
     val registered get() = token.isNotBlank()
+    val latestToken get() = pendingToken.ifBlank { token }
     override fun toString() = "HuaweiSubscription(registered=$registered)"
 }
 
@@ -72,7 +75,7 @@ internal object InboxStorage {
             .put("key", session.key).put("instance", session.pushInstance).put("endpoint", session.endpoint)
         session.huawei?.let {
             payload.put("huawei", JSONObject().put("instance", it.instance).put("token", it.token)
-                .put("preview", it.preview))
+                .put("pendingToken", it.pendingToken).put("preview", it.preview))
         }
         val cipher = Cipher.getInstance(CIPHER)
         cipher.init(Cipher.ENCRYPT_MODE, secret())
@@ -91,7 +94,8 @@ internal object InboxStorage {
             InboxSession(json.getString("origin"), json.getInt("user"), json.getString("token"),
                 (0 until muted.length()).map { muted.getString(it) }.toSet(), json.getString("key"),
                 json.optString("instance"), json.optString("endpoint"), json.optJSONObject("huawei")?.let {
-                    HuaweiSubscription(it.getString("instance"), it.optBoolean("preview"), it.optString("token"))
+                    HuaweiSubscription(it.getString("instance"), it.optBoolean("preview"), it.optString("token"),
+                        it.optString("pendingToken"))
                 })
         }.getOrNull()
     }

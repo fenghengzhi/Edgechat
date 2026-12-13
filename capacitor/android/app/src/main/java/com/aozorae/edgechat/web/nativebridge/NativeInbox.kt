@@ -1,7 +1,6 @@
 package com.aozorae.edgechat.web.nativebridge
 
 import android.content.Context
-import android.content.Intent
 import androidx.core.app.NotificationManagerCompat
 import org.json.JSONObject
 import java.util.UUID
@@ -38,8 +37,8 @@ object NativeInbox {
             old.origin == login.origin && old.token == login.token
         if (!sameUser) {
             replace(context, null)
-            context.stopService(Intent(context, InboxService::class.java))
             if (old != null) {
+                InboxService.sessionClosed(old.key)
                 OfflinePushService.disconnect(context, old)
                 HuaweiPush.disconnect(context, old)
                 InboxNotifications.clear(context, old.huawei != null)
@@ -76,9 +75,9 @@ object NativeInbox {
             OfflinePushService.disconnect(context, old)
             return
         }
-        val next = old.copy(pushInstance = old.pushInstance.ifBlank { UUID.randomUUID().toString() }, huawei = null)
+        check(old.huawei == null) { "Disconnect Huawei push before switching providers" }
+        val next = old.copy(pushInstance = old.pushInstance.ifBlank { UUID.randomUUID().toString() })
         replace(context, next)
-        HuaweiPush.disconnect(context, old)
         OfflinePushService.register(context, next)
     }
 
@@ -120,86 +119,89 @@ object NativeInbox {
         InboxNotifications.dismissCall(context, id)
     }
 
+    // Only the native WebSocket sends the returned acknowledgement. It is
+    // scoped to this installation and one event, never a whole account.
     @Synchronized
-    fun receive(context: Context, source: InboxSession, event: JSONObject) {
-        val login = session(context)?.takeIf { it.key == source.key } ?: return
-        val type = event.optString("type")
-        if (type == "call_negotiate" || type == "call_ended") {
-            dismissCall(context, event.optString("callId"), ended = true)
-            return
+    fun receive(context: Context, source: InboxSession, event: JSONObject): String? {
+        val login = session(context)?.takeIf { it.key == source.key } ?: return null
+        val foreground = resumed && chatOpen
+        val binding = login.huawei?.takeIf { it.registered }
+        fun ack(roomId: Int) = binding?.let {
+            JSONObject().put("type", "huawei_ack").put("instance", it.instance).put("roomId", roomId)
         }
-        if (resumed && chatOpen) {
-            // Remember foreground messages too. A delayed distributor packet must
-            // not alert again once the user leaves the app.
-            val room = event.optJSONObject("room")
-            if (type == "room_message" || type == "message") {
-                recordMessage(context, room?.optInt("id") ?: event.optInt("roomId"), event.optLong("messageId"))
-            }
-            return
-        }
-        when (type) {
+        when (event.optString("type")) {
+            "call_negotiate", "call_ended" -> dismissCall(context, event.optString("callId"), ended = true)
             "call_invite" -> {
-                if (event.optInt("calleeId") != login.userId) return
-                val users = event.optJSONArray("users") ?: return
+                if (event.optInt("calleeId") != login.userId) return null
+                val users = event.optJSONArray("users") ?: return null
                 val caller = (0 until users.length()).mapNotNull { users.optJSONObject(it) }
-                    .firstOrNull { it.optInt("id") == event.optInt("callerId") } ?: return
-                incoming(context, login, event, caller.optString("name"))
+                    .firstOrNull { it.optInt("id") == event.optInt("callerId") } ?: return null
+                if (incoming(context, login, event, caller.optString("name"), foreground)) {
+                    return ack(event.getInt("roomId"))?.put("callId", event.getString("callId"))?.toString()
+                }
             }
             "room_message" -> {
-                val room = event.optJSONObject("room") ?: return
+                val room = event.optJSONObject("room") ?: return null
                 val kind = room.optString("kind")
                 val id = room.optInt("id")
                 val attention = event.optBoolean("mentionsMe") || event.optBoolean("replyToMe")
-                if (login.muted(kind, id) && !attention) return
-                val sender = event.optJSONObject("sender")
                 val dm = kind == "dm"
+                if (login.muted(kind, id) && (dm || !attention)) return null
+                val sender = event.optJSONObject("sender")
                 val title = if (dm) sender?.optString("displayName").orEmpty().ifBlank {
                     sender?.optString("username").orEmpty()
                 } else room.optString("name")
                 val preview = if (dm || attention) event.optString("contentPreview") else ""
-                message(context, login, kind, id, event.optLong("messageId"), title, preview,
-                    if (dm) sender?.optString("avatarUrl") else null)
+                val messageId = event.optLong("messageId")
+                val handled = message(context, login, kind, id, messageId, title, preview,
+                    if (dm) sender?.optString("avatarUrl") else null, foreground)
+                if (handled && dm && messageId > 0) return ack(id)?.put("messageId", messageId)?.toString()
             }
             "message" -> {
                 val id = event.optInt("roomId")
-                if (event.optInt("recipientId") != login.userId || login.muted("dm", id)) return
+                if (event.optInt("recipientId") != login.userId || login.muted("dm", id)) return null
                 message(context, login, "dm", id, event.optLong("messageId"),
-                    event.optString("senderName"), event.optString("preview"), event.optString("avatarUrl"))
+                    event.optString("senderName"), event.optString("preview"), event.optString("avatarUrl"), foreground)
             }
         }
+        return null
     }
 
     @Synchronized
-    fun incoming(context: Context, login: InboxSession, event: JSONObject, name: String, viaHuawei: Boolean = false) {
-        if (session(context)?.key != login.key) return
+    fun incoming(context: Context, login: InboxSession, event: JSONObject, name: String, foreground: Boolean = false): Boolean {
+        val current = session(context)?.takeIf { it.key == login.key } ?: return false
         val id = event.optString("callId")
         val room = event.optInt("roomId")
         val expires = event.optLong("expiresAt")
         val media = event.optString("media")
-        if (room <= 0 || login.muted("dm", room) || name.isBlank() || media !in setOf("audio", "video")) return
-        if (!id.matches(Regex("[a-fA-F0-9-]{36}")) || expires <= System.currentTimeMillis()) return
-        if (ringing == id || "ended:$id" in recent) return
-        if (!viaHuawei && login.huawei?.registered == true && !resumed) return
+        if (room <= 0 || current.muted("dm", room) || name.isBlank() || media !in setOf("audio", "video")) return false
+        if (!id.matches(Regex("[a-fA-F0-9-]{36}")) || expires <= System.currentTimeMillis()) return false
+        if ("ended:$id" in recent) return false
+        if (ringing == id || foreground) return true
         ringing?.let { dismissCall(context, it, ended = true) }
+        val title = if (current.huawei?.preview == false) "EdgeChat" else name
+        if (!InboxNotifications.incoming(context, current, room, id, title, media, expires)) return false
         ringing = id
-        InboxNotifications.incoming(context, login, room, id, name, media, expires)
+        return true
     }
 
     @Synchronized
     fun message(context: Context, login: InboxSession, kind: String, roomId: Int, messageId: Long,
-                title: String, body: String, avatar: String?, viaHuawei: Boolean = false) {
-        if (session(context)?.key != login.key || roomId <= 0 || kind !in setOf("dm", "public", "private")) return
-        if (!viaHuawei && kind == "dm" && login.huawei?.registered == true && !resumed) return
-        if (!recordMessage(context, roomId, messageId)) return
-        InboxNotifications.message(context, login, kind, roomId, title, body, avatar)
-    }
-
-    private fun recordMessage(context: Context, roomId: Int, messageId: Long): Boolean {
-        if (roomId <= 0 || messageId <= 0) return true
+                title: String, body: String, avatar: String?, foreground: Boolean = false): Boolean {
+        val current = session(context)?.takeIf { it.key == login.key } ?: return false
+        if (roomId <= 0 || kind !in setOf("dm", "public", "private")) return false
+        if (kind == "dm" && current.muted(kind, roomId)) return false
         val latest = context.getSharedPreferences("inbox.latest", Context.MODE_PRIVATE)
         val room = roomId.toString()
-        if (messageId <= latest.getLong(room, 0)) return false
-        latest.edit().putLong(room, messageId).apply()
+        val last = latest.getLong(room, 0)
+        if (messageId > 0 && messageId <= last) return messageId == last
+        if (!foreground) {
+            val hidden = kind == "dm" && current.huawei?.preview == false
+            val posted = if (hidden) InboxNotifications.message(context, current, kind, roomId, "EdgeChat", "", null)
+                else InboxNotifications.message(context, current, kind, roomId, title, body, avatar)
+            if (!posted) return false
+        }
+        if (messageId > 0) latest.edit().putLong(room, messageId).apply()
         return true
     }
 }

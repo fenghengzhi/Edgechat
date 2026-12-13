@@ -1,5 +1,6 @@
 import { ApiError } from './errors.js';
 import { hashOpaqueToken } from './mobile-session.js';
+import { handledByNativeInbox } from './do-bridge.js';
 
 const oauthUrl = 'https://oauth-login.cloud.huawei.com/oauth2/v3/token';
 const authCache = new WeakMap();
@@ -34,6 +35,24 @@ async function authenticate(clientId, secret, send) {
     throw new Error('Huawei OAuth unavailable');
   }
   return { clientId, token: data.access_token, renewAt: Date.now() + (Math.min(seconds, 3600) - 60) * 1000 };
+}
+
+// CI can check the installed credentials without reading them back from
+// Cloudflare or sending a notification. Only a short-lived digest is deployed.
+export async function verifyHuaweiDeployment(env, challenge, send = fetch) {
+  if (!challenge || !/^[a-f0-9]{64}$/.test(challenge)) return undefined;
+  const [expires, digest] = String(env.EDGECHAT_PUSH_PROBE || '').split(':');
+  if (!(Number(expires) > Date.now()) || await hashOpaqueToken(challenge) !== digest) return undefined;
+  const appId = huaweiAppId(env);
+  if (!appId) return false;
+  try {
+    const clientId = String(env.HUAWEI_CLIENT_ID || appId).trim();
+    const auth = await authenticate(clientId, env.HUAWEI_CLIENT_SECRET, send);
+    authCache.set(env, auth);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function messageBody(subscription, userId, event, ttl, categories) {
@@ -86,6 +105,7 @@ export function createHuaweiSender(env, send) {
 
   return async (row, subscription, event) => {
     if (subscription.appId !== appId) return;
+    if (await handledByNativeInbox(env, row, subscription.instance, event)) return;
     const expires = Math.min(row.valid_until, event.expiresAt ?? Infinity);
     for (let attempt = 0; attempt < 2; attempt++) {
       if (expires - Date.now() < 1000) return;

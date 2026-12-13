@@ -44,9 +44,9 @@ internal object HuaweiNotification {
         val name = title.takeIf { preview && it.isNotBlank() } ?: "EdgeChat"
         if (data["type"] == "message") {
             NativeInbox.message(context, login, "dm", room, data.getValue("messageId").toLong(),
-                name, if (preview) body else "", null, viaHuawei = true)
+                name, if (preview) body else "", null)
         } else {
-            NativeInbox.incoming(context, login, JSONObject(data), name, viaHuawei = true)
+            NativeInbox.incoming(context, login, JSONObject(data), name)
         }
     }
 

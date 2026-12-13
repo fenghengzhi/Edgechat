@@ -56,6 +56,7 @@ import { pruneTelegramNotifications, rescueTelegramNotifications } from './integ
 import { ChannelRoom } from './do/ChannelRoom.js';
 import { Scheduler } from './do/Scheduler.js';
 import { UserInbox } from './do/UserInbox.js';
+import { verifyHuaweiDeployment } from './huawei-push.js';
 import { forwardInboxConnection, forwardRoomConnection } from './do-bridge.js';
 import { runScheduledGc } from './gc.js';
 import { updateCurrentDeviceSessionVersion } from './mobile-session.js';
@@ -94,7 +95,11 @@ app.use('/api/*', async (c, next) => {
   await next();
 });
 
-app.get('/api/health', (c) => c.json({ ok: true }));
+app.get('/api/health', async c => {
+  const huawei = await verifyHuaweiDeployment(c.env, c.req.header('X-EdgeChat-Push-Probe'));
+  if (huawei !== undefined) c.header('Cache-Control', 'private, no-store');
+  return c.json({ ok: true, huawei });
+});
 
 app.get('/api/site', async (c) => {
   const site = await getSiteSettings(c.env.DB);

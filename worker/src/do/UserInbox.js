@@ -2,9 +2,19 @@ import { isVerifiedInternalRequest, parseVerifiedUserId } from '../verified-iden
 import { durableObjectHealth } from '../maintenance/do-health.ts';
 import { handleCallLease } from '../calls/lease.ts';
 import { validateSession } from '../session.js';
+import { hashOpaqueToken } from '../mobile-session.js';
 import { createMessageMarkdownParser, markdownToPlainText } from '../../../shared/message-markdown.ts';
 
 let previewMarkdown;
+
+function receiptKey(hash, { instance, roomId, messageId, callId }) {
+  if (!hash || !Number.isSafeInteger(roomId) || roomId < 1 ||
+    typeof instance !== 'string' || !/^[0-9a-f-]{36}$/i.test(instance)) return null;
+  const prefix = `${hash}:${instance}:${roomId}`;
+  if (Number.isSafeInteger(messageId) && messageId > 0 && callId === undefined) return prefix + ':m:' + messageId;
+  if (typeof callId === 'string' && /^[0-9a-f-]{36}$/i.test(callId) && messageId === undefined) return prefix + ':c:' + callId;
+  return null;
+}
 
 function nativeMessage(payload) {
   previewMarkdown ??= createMessageMarkdownParser();
@@ -26,6 +36,42 @@ export class UserInbox {
     this.state = state;
     this.env = env;
     this.connections = new Set(state.getWebSockets());
+    this.receipts = new Map();
+    this.pendingReceipts = new Map();
+  }
+
+  // Dispatch of WebSocket events and push runs in parallel. A short bounded
+  // buffer handles either arrival order. Losing the buffer only causes HMS
+  // to be used, never the loss of a notification.
+  async webSocketMessage(socket, packet) {
+    if (!this.connections.has(socket) || typeof packet !== 'string' || packet.length > 300) return;
+    const meta = socket.deserializeAttachment();
+    if (!meta?.native || !meta.token) return;
+    let ack;
+    try { ack = JSON.parse(packet); } catch { return; }
+    if (ack?.type !== 'huawei_ack') return;
+    const key = receiptKey(await hashOpaqueToken(meta.token), ack);
+    if (!key) return;
+    this.receipts.set(key, Date.now());
+    if (this.receipts.size > 256) this.receipts.delete(this.receipts.keys().next().value);
+    this.pendingReceipts.get(key)?.(true);
+  }
+
+  async awaitNativeReceipt(query) {
+    const key = receiptKey(query.sessionHash, query);
+    if (!key) return false;
+    if (this.receipts.get(key) > Date.now() - 10000) return true;
+    if (this.pendingReceipts.size >= 128 || this.pendingReceipts.has(key)) return false;
+    if (![...this.connections].some(socket => socket.deserializeAttachment()?.native)) return false;
+    return new Promise(resolve => {
+      const done = handled => {
+        clearTimeout(timer);
+        this.pendingReceipts.delete(key);
+        resolve(handled);
+      };
+      const timer = setTimeout(() => done(false), 1400);
+      this.pendingReceipts.set(key, done);
+    });
   }
 
   async broadcast(payload) {
@@ -93,6 +139,11 @@ export class UserInbox {
       if (currentCall?.expiresAt > Date.now()) ready.pendingRoomId = currentCall.roomId;
       server.send(JSON.stringify(ready));
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (url.pathname === '/native-receipt' && request.method === 'POST') {
+      if (!isVerifiedInternalRequest(request)) return new Response('Unauthorized', { status: 401 });
+      return Response.json({ handled: await this.awaitNativeReceipt(await request.json()) });
     }
 
     if (url.pathname === '/notify' && request.method === 'POST') {

@@ -255,3 +255,69 @@ test('provider failures do not leak secrets, suppress Web Push delivery or remov
   assert.deepEqual(f.warnings.mock.calls.map(c => c.arguments), [['web_push_delivery_failed']]);
   assert.equal((await f.rows()).length, 2);
 });
+
+test('native receipts skip only the registered installation, session and event, never another phone', async t => {
+  const { UserInbox } = await import('../worker/src/do/UserInbox.js');
+  const f = fixture(t);
+  const first = device(), second = device();
+  assert.equal(await f.register(first), 200);
+  assert.equal(await f.register(second, f.second), 200);
+  const native = { close: t.mock.fn(), deserializeAttachment: () => ({ native: true, userId: 2, token: f.receiver }) };
+  const browser = { deserializeAttachment: () => ({ userId: 2, token: f.second }) };
+  const inbox = new UserInbox({ getWebSockets: () => [native, browser] }, f.env);
+  const ack = (instance, fields) => JSON.stringify({ type: 'huawei_ack', roomId: 10, instance, ...fields });
+  const probe = 'https://cfchat.internal/native-receipt';
+  assert.equal((await inbox.fetch(new Request(probe, { method: 'POST' }))).status, 401);
+  let checked = 0;
+  f.env.USER_INBOX = {
+    idFromName: name => name,
+    get: id => ({ fetch: (url, init) => {
+      assert.equal(id, 'user:2');
+      assert.equal(url, probe);
+      const query = JSON.parse(init.body);
+      assert.ok(!init.body.includes(f.receiver) && !init.body.includes(first.token));
+      assert.doesNotMatch(init.body, /私人预览/);
+      checked++;
+      const result = inbox.fetch(new Request(url, init));
+      if (query.callId) setTimeout(() => inbox.webSocketMessage(native, ack(first.instance, { callId: query.callId })), 10);
+      return result;
+    } }),
+  };
+  await inbox.webSocketMessage(native, ack(first.instance, { messageId: 42 }));
+  await inbox.webSocketMessage(native, ack(second.instance, { messageId: 42 }));
+  await inbox.webSocketMessage(browser, ack(second.instance, { messageId: 42 }));
+  await inbox.webSocketMessage(native, 'invalid json');
+  const call = { type: 'call', callId: randomUUID(), roomId: 10, media: 'video', expiresAt: Date.now() + 30_000 };
+  await Promise.all([f.deliver(), f.deliver(call)]);
+  assert.equal(checked, 4);
+  assert.deepEqual(f.sent().map(p => p.token[0]), [second.token, second.token]);
+  assert.equal(inbox.pendingReceipts.size, 0);
+  inbox.webSocketClose(native, 1000, 'done');
+  assert.deepEqual(native.close.mock.calls[0].arguments, [1000, 'done']);
+  await f.deliver({ ...message, messageId: 43 });
+  assert.equal(f.sent().length, 4);
+  f.env.USER_INBOX.get = () => { throw new Error('inbox unavailable'); };
+  await f.deliver({ ...message, messageId: 44 });
+  assert.equal(f.sent().length, 6);
+});
+
+test('only the expiring deployment challenge can verify OAuth and the health response never contains credentials', async t => {
+  const { verifyHuaweiDeployment } = await import('../worker/src/huawei-push.js');
+  const { hashOpaqueToken } = await import('../worker/src/mobile-session.js');
+  const f = fixture(t);
+  const challenge = randomBytes(32).toString('hex');
+  const digest = await hashOpaqueToken(challenge);
+  f.env.EDGECHAT_PUSH_PROBE = (Date.now() + 300_000) + ':' + digest;
+  const send = t.mock.fn(() => credential('never-return-this'));
+  assert.equal(await verifyHuaweiDeployment(f.env, undefined, send), undefined);
+  assert.equal(await verifyHuaweiDeployment(f.env, randomBytes(32).toString('hex'), send), undefined);
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(await verifyHuaweiDeployment(f.env, challenge, send), true);
+  assert.equal(send.mock.calls.length, 1);
+  assert.equal(send.mock.calls[0].arguments[0], oauth);
+  assert.equal(await verifyHuaweiDeployment(f.env, challenge, () => Response.json({ error: 'invalid' })), false);
+  f.env.EDGECHAT_PUSH_PROBE = (Date.now() - 1) + ':' + digest;
+  assert.equal(await verifyHuaweiDeployment(f.env, challenge, send), undefined);
+  assert.equal(send.mock.calls.length, 1);
+  assert.deepEqual(await (await f.request('/api/health', '')).json(), { ok: true });
+});

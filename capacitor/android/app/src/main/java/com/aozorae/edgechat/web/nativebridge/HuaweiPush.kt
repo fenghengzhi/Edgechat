@@ -69,11 +69,21 @@ internal object HuaweiPush {
             var ready = false
             try {
                 if (source != null && enabled == false) {
-                    if (NativeInbox.setHuawei(context, source, null) != null) disconnect(context, source)
-                    lastError = ""
+                    val binding = source.huawei
+                    // A failed DELETE must leave both the UI and encrypted binding
+                    // intact, so the user can retry once the connection recovers.
+                    if (binding != null && !unsubscribe(source, binding)) {
+                        lastError = "network"
+                    } else {
+                        if (binding != null && NativeInbox.setHuawei(context, source, null) != null) {
+                            disconnect(context, source, revoked = true)
+                        }
+                        lastError = ""
+                    }
                 }
                 if (available && source != null) {
-                    ready = configured(context, source, enabled == true)
+                    ready = if (enabled == false) configured && configKey == source.key
+                        else configured(context, source, enabled == true)
                     if (enabled == true || (enabled == null && preview != null && source.huawei != null)) {
                         when {
                             !ready -> lastError = "configuration"
@@ -85,7 +95,7 @@ internal object HuaweiPush {
                                 val login = NativeInbox.setHuawei(context, source, binding)
                                 if (login != null) {
                                     restoredKey = login.key
-                                    register(context, login, binding.token, preview ?: binding.preview)
+                                    register(context, login, binding.latestToken, preview ?: binding.preview)
                                 }
                             }
                         }
@@ -112,11 +122,10 @@ internal object HuaweiPush {
             try {
                 if (!available(app) || !configured(app, login, restore)) {
                     lastError = "configuration"
-                    NativeInbox.setHuawei(app, login, binding.copy(token = ""))
                     return@execute
                 }
                 // getToken is requested once on startup. Preference changes reuse it.
-                register(app, login, if (restore) "" else binding.token, binding.preview)
+                register(app, login, if (restore) "" else binding.latestToken, binding.preview)
             } catch (_: Exception) {
                 lastError = "network"
             }
@@ -135,7 +144,7 @@ internal object HuaweiPush {
             val binding = login.huawei ?: return@execute
             if (token.isBlank()) {
                 lastError = "token"
-            } else if (token != binding.token) {
+            } else if (token != binding.token || binding.pendingToken.isNotEmpty()) {
                 try {
                     if (configured(context, login, false)) register(context, login, token, binding.preview)
                 } catch (_: Exception) {
@@ -156,6 +165,15 @@ internal object HuaweiPush {
             }
         }
         if (token.isBlank() || active(context, login) == null) return
+        // Preserve the last confirmed token across a rotation. If the POST
+        // response is lost, the new token must also be revocable after restart.
+        if (binding.pendingToken.isNotEmpty() && binding.pendingToken != token &&
+            !removeToken(login, binding.pendingToken, binding.instance)) {
+            lastError = "network"
+            return
+        }
+        val pending = binding.copy(pendingToken = token.takeUnless { it == binding.token }.orEmpty())
+        val source = NativeInbox.setHuawei(context, login, pending) ?: return
         val muted = login.mutedRooms.filter { it.startsWith("dm:") }
             .mapNotNull { it.substringAfter(':').toIntOrNull() }.take(1024)
         val data = JSONObject().put("appId", context.getString(R.string.huawei_app_id))
@@ -166,22 +184,22 @@ internal object HuaweiPush {
             lastError = "registration"
             return
         }
-        val registered = binding.copy(token = token, preview = preview)
-        if (NativeInbox.setHuawei(context, login, registered) == null) unsubscribe(login, registered)
+        val registered = binding.copy(token = token, preview = preview, pendingToken = "")
+        if (NativeInbox.setHuawei(context, source, registered) == null) unsubscribe(login, registered)
     }
 
-    private fun unsubscribe(login: InboxSession, binding: HuaweiSubscription) {
-        if (!binding.registered) return
-        request(login, SUBSCRIPTION, "DELETE", JSONObject()
-            .put("token", binding.token).put("instance", binding.instance))
-    }
+    private fun removeToken(login: InboxSession, token: String, instance: String) =
+        request(login, SUBSCRIPTION, "DELETE", JSONObject().put("token", token).put("instance", instance)) != null
 
-    fun disconnect(context: Context, login: InboxSession) {
+    private fun unsubscribe(login: InboxSession, binding: HuaweiSubscription): Boolean =
+        setOf(binding.pendingToken, binding.token).all { it.isBlank() || removeToken(login, it, binding.instance) }
+
+    fun disconnect(context: Context, login: InboxSession, revoked: Boolean = false) {
         val binding = login.huawei ?: return
         val app = context.applicationContext
         if (restoredKey == login.key) restoredKey = ""
         tasks.execute {
-            runCatching { unsubscribe(login, binding) }
+            if (!revoked) runCatching { unsubscribe(login, binding) }
             // The token belongs to this installation, not to a chat account.
             // Avoid invalidating a newer login that has already opted in.
             if (NativeInbox.session(app)?.huawei == null) runCatching { HuaweiSdk.delete(app) }

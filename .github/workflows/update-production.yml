@@ -4,8 +4,6 @@ on:
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: true
-      HUAWEI_PUSH_BOOTSTRAP:
-        required: false
 permissions:
   contents: read
 jobs:
@@ -52,15 +50,26 @@ jobs:
       - name: Deploy to the existing Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          HUAWEI_PUSH_BOOTSTRAP: ${{ secrets.HUAWEI_PUSH_BOOTSTRAP }}
         run: |
+          # Check OAuth inside the deployed Worker. GitHub never receives the
+          # Huawei secret or access token. The probe expires after five minutes.
+          probe="$(openssl rand -hex 32)"
+          echo "::add-mask::$probe"
+          digest="$(printf %s "$probe" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+          expires="$(( ($(date +%s) + 300) * 1000 ))"
+          jq --arg check "$expires:$digest" '.vars.EDGECHAT_PUSH_PROBE = $check' wrangler.production.json > .tmp/with-probe.json
+          mv .tmp/with-probe.json wrangler.production.json
           node .github/scripts/deploy-production.mjs
-          required='["WEB_PUSH_VAPID_JWK"]'
-          if [[ -n "$HUAWEI_PUSH_BOOTSTRAP" ]]; then
-            required='["WEB_PUSH_VAPID_JWK","HUAWEI_APP_ID","HUAWEI_CLIENT_SECRET"]'
-          fi
-          unset HUAWEI_PUSH_BOOTSTRAP
+          required='["WEB_PUSH_VAPID_JWK","HUAWEI_APP_ID","HUAWEI_CLIENT_SECRET"]'
           npx --no-install wrangler secret list --config wrangler.production.json --format json | jq -e --argjson required "$required" '($required - map(.name)) == []' > /dev/null
+          for attempt in 1 2 3; do
+            if curl -fsS --max-time 10 -H "X-EdgeChat-Push-Probe: $probe" https://chat.fenghengzhi.com/api/health | jq -e '.huawei == true' > /dev/null; then
+              echo "Huawei OAuth verified by the production Worker." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 4
+          done
+          echo "::warning::The Worker was deployed but Huawei OAuth could not be verified."
       - name: Verify the production endpoints
         env:
           SITE_ORIGIN: https://chat.fenghengzhi.com

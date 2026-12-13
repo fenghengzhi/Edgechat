@@ -6,6 +6,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.aozorae.edgechat.web.R
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -27,6 +30,33 @@ class HuaweiPushContractTest {
         } else {
             assertNotNull(service)
             assertFalse(service!!.exported)
+        }
+    }
+
+    @Test
+    fun offlineDisableKeepsConfirmedAndPendingTokensForRetry() {
+        assumeTrue(NativeInbox.session(context) == null)
+        val login = InboxSession("https://127.0.0.1:1", 5, "test-session", emptySet())
+        val binding = HuaweiSubscription(token = "old-huawei-token", pendingToken = "pending-huawei-token")
+        val completed = CountDownLatch(1)
+        lateinit var status: JSONObject
+        try {
+            NativeInbox.configure(context, login)
+            NativeInbox.setHuawei(context, login, binding)
+            HuaweiPush.settings(context, false, null) {
+                status = it
+                completed.countDown()
+            }
+            assertTrue(completed.await(15, TimeUnit.SECONDS))
+            assertEquals("network", status.getString("error"))
+            assertTrue(status.getBoolean("requested"))
+            assertTrue(status.getBoolean("registered"))
+            assertEquals(binding, InboxStorage.load(context)?.huawei)
+            assertFalse(status.toString().contains(binding.token))
+            assertFalse(status.toString().contains(binding.pendingToken))
+        } finally {
+            NativeInbox.session(context)?.let { NativeInbox.setHuawei(context, it, null) }
+            NativeInbox.configure(context, null)
         }
     }
 

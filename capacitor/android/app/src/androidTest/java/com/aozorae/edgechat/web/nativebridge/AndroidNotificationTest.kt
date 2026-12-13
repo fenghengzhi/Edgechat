@@ -8,7 +8,9 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.aozorae.edgechat.web.R
 import java.util.UUID
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -31,6 +33,73 @@ class AndroidNotificationTest {
             SystemClock.sleep(50)
         } while (SystemClock.elapsedRealtime() < end)
         throw AssertionError("Timed out checking notification $tag, visible=$visible")
+    }
+
+    @Test
+    fun huaweiAcknowledgesOnlyHandledPrivateEventsAndRespectsPreviewConsent() {
+        assumeTrue(NativeInbox.session(context) == null)
+        if (Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val login = InboxSession("https://127.0.0.1:1", 123, "test-session", setOf("dm:2"))
+        val binding = HuaweiSubscription(token = "test-huawei-token")
+        val id = UUID.randomUUID().toString()
+        val wasResumed = NativeInbox.resumed
+        val wasOpen = NativeInbox.chatOpen
+        fun dm(room: Int, kind: String = "dm") = JSONObject().put("type", "room_message")
+            .put("room", JSONObject().put("id", room).put("kind", kind))
+            .put("messageId", 90).put("contentPreview", "Hello")
+            .put("sender", JSONObject().put("displayName", "Alex").put("avatarUrl", "/files/1"))
+        fun ack(event: JSONObject): JSONObject {
+            val result = JSONObject(requireNotNull(NativeInbox.receive(context, login, event)))
+            assertEquals(4, result.length())
+            assertEquals("huawei_ack", result.getString("type"))
+            assertEquals(binding.instance, result.getString("instance"))
+            return result
+        }
+        try {
+            NativeInbox.configure(context, login)
+            NativeInbox.resumed = true
+            NativeInbox.chatOpen = true
+            assertNull(NativeInbox.receive(context, login, dm(9)))
+            NativeInbox.setHuawei(context, login, binding)
+            assertNull(NativeInbox.receive(context, login.copy(key = "stale"), dm(6)))
+            assertNull(NativeInbox.receive(context, login, dm(2)))
+            assertNull(NativeInbox.receive(context, login, dm(3, "public")))
+            assertEquals(4, ack(dm(4)).getInt("roomId"))
+            assertNull(find("edgechat:dm:4"))
+            NativeInbox.resumed = false
+            NativeInbox.chatOpen = false
+            val message = ack(dm(5))
+            assertEquals(5, message.getInt("roomId"))
+            assertEquals(90L, message.getLong("messageId"))
+            val notification = awaitNotification("edgechat:dm:5")!!
+            assertEquals("EdgeChat", notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals(context.getString(R.string.direct_message),
+                notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            assertNull(notification.getLargeIcon())
+            val call = JSONObject().put("type", "call_invite").put("callId", id).put("media", "audio")
+                .put("roomId", 5).put("callerId", 10).put("calleeId", 123)
+                .put("users", JSONArray().put(JSONObject().put("id", 10).put("name", "Alex")))
+                .put("expiresAt", System.currentTimeMillis() + 35_000)
+            assertEquals(id, ack(call).getString("callId"))
+            val incoming = awaitNotification("edgechat:call:$id")!!
+            assertEquals("EdgeChat", incoming.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals(context.getString(R.string.incoming_audio),
+                incoming.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            assertNull(NativeInbox.receive(context, login, call.put("type", "call_ended")))
+            assertNull(NativeInbox.receive(context, login, call.put("type", "call_invite")))
+            NativeInbox.setHuawei(context, NativeInbox.session(context)!!, binding.copy(preview = true))
+            assertEquals(6, ack(dm(6)).getInt("roomId"))
+            val revealed = awaitNotification("edgechat:dm:6")!!
+            assertEquals("Alex", revealed.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals("Hello", revealed.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        } finally {
+            NativeInbox.resumed = wasResumed
+            NativeInbox.chatOpen = wasOpen
+            NativeInbox.session(context)?.let { NativeInbox.setHuawei(context, it, null) }
+            NativeInbox.configure(context, null)
+        }
     }
 
     @Test

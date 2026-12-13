@@ -41,6 +41,7 @@ async function settings({ enabled = true, available = true, usingNtfy = false } 
       reads++;
       if (options) {
         writes.push({ ...options });
+        if (options.enabled === false && huawei.offline) return { ...huawei, error: 'network' };
         if (options.enabled !== undefined) {
           huawei.requested = options.enabled;
           huawei.registered = false;
@@ -86,6 +87,20 @@ test('Huawei Push replaces ntfy, shows generic notifications first and saves pre
   assert.ok(page.find('settings.push.saveFailed'));
   await page.click('huaweiDisable');
   assert.ok(page.find('connect') && !page.find('input'));
+});
+
+test('the main notification toggle retains the binding until remote unsubscription succeeds', async () => {
+  const page = await settings();
+  await page.click('huaweiEnable');
+  page.huawei.registered = true;
+  page.huawei.offline = true;
+  await page.click('toggle');
+  assert.deepEqual(page.writes.at(-1), { enabled: false });
+  assert.ok(page.find('settings.push.saveFailed') && page.find('huaweiDisable'));
+  page.huawei.offline = false;
+  await page.click('toggle');
+  assert.equal(page.huawei.requested, false);
+  assert.ok(!page.find('huawei'));
 });
 
 test('registration retries do not pile up polls or resume after leaving the settings page', async () => {

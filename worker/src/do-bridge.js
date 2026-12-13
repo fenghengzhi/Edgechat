@@ -70,6 +70,23 @@ export async function notifyUserInbox(env, userId, payload) {
 	return response;
 }
 
+// A connected socket can outlive a killed process. Only skip the system push
+// when the same Android installation has handled this exact event.
+export async function handledByNativeInbox(env, row, instance, event) {
+  if (!env.USER_INBOX) return false;
+  try {
+    const response = await getUserInboxStub(env, row.user_id).fetch(`${INTERNAL_ORIGIN}/native-receipt`, {
+      method: 'POST', headers: createInternalHeaders({ 'Content-Type': 'application/json' }),
+      signal: AbortSignal.timeout(2200),
+      body: JSON.stringify({ sessionHash: row.session_hash, instance, roomId: event.roomId,
+        messageId: event.messageId, callId: event.callId }),
+    });
+    return response.ok && (await response.json()).handled === true;
+  } catch {
+    return false;
+  }
+}
+
 export function updateCallLease(env, userId, lease, release = false) {
   return getUserInboxStub(env, userId).fetch(`${INTERNAL_ORIGIN}/call-${release ? 'release' : 'claim'}`, {
     method: 'POST', headers: createInternalHeaders({ 'Content-Type': 'application/json' }),

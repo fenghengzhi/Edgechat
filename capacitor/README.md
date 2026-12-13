@@ -19,6 +19,8 @@ The Debug APK is written to `capacitor/android/app/build/outputs/apk/debug/app-d
 
 ## Huawei Push Kit
 
+When a registered installation handles a private message or invitation on its native WebSocket it acknowledges that specific event. The Worker waits up to 1.4 seconds for this receipt if the inbox still has a native connection. It sends via Push Kit if there is no receipt or the connection has disappeared. Other devices still get their own notifications. Late receipts may cause a duplicate. Huawei can limit delivery until it approves the relevant message category.
+
 This fork also builds a signed `edgechat-huawei` artifact on trusted pushes to master. Unzip it and install `edgechat-huawei.apk` on a phone that supports Android APKs and HMS Core. The Huawei package `com.fenghengzhi.edgechat` is independent of the standard APK. Sign in again, allow notifications, then enable Huawei Push under message and call settings. No ntfy installation is needed. Switching providers replaces the previous offline subscription for that login.
 
 The Worker uses Huawei notification messages so the system can show an alert when the app process is gone. Huawei receives the device push token, the notification type and opaque routing fields. By default the notification omits names and message text. The preview option sends the sender's name and a short text preview to Huawei for display. Tapping a call opens the app for verification and manual pickup. Force stops, disabled notifications and vendor limits can prevent delivery.

@@ -33,6 +33,12 @@ async function refresh(change = {}, attempts = 0) {
   enablingHuawei.value = change.huawei?.enabled === true;
   failed.value = false;
   try {
+    // The system can still render remote previews after our process exits.
+    // Keep the binding and the retry button until the server confirms removal.
+    if (change.toggle && notificationsEnabled.value && huawei.value?.requested) {
+      huawei.value = await nativeHuaweiPush({ enabled: false });
+      if (huawei.value.requested) return;
+    }
     if (change.toggle) await toggleNotifications();
     else await syncNotificationPermission();
     if (disposed || !notificationsEnabled.value) {

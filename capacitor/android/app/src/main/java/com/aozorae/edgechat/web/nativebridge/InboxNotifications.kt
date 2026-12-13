@@ -91,10 +91,16 @@ internal object InboxNotifications {
             .put("action", action).put("expiresAt", expires)
     }
 
-    fun incoming(context: Context, login: InboxSession, room: Int, id: String, name: String, media: String, expires: Long) {
-        val manager = NotificationManagerCompat.from(context)
-        if (!manager.areNotificationsEnabled()) return
+    private fun canNotify(context: Context, channel: String): Boolean {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
         channels(context)
+        return Build.VERSION.SDK_INT < 26 || context.getSystemService(NotificationManager::class.java)
+            .getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    fun incoming(context: Context, login: InboxSession, room: Int, id: String, name: String, media: String, expires: Long): Boolean {
+        if (!canNotify(context, CALLS)) return false
+        val manager = NotificationManagerCompat.from(context)
         val video = media == "video"
         val type = context.getString(if (video) R.string.incoming_video else R.string.incoming_audio)
         val caller = Person.Builder().setName(name.take(96)).setImportant(true).build()
@@ -113,11 +119,16 @@ internal object InboxNotifications {
             .setContentIntent(intent("open")).setAutoCancel(true)
             .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
             .build()
-        manager.notify("edgechat:call:$id", NOTIFICATION_ID, notification)
+        try {
+            manager.notify("edgechat:call:$id", NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            return false
+        }
         if (Build.VERSION.SDK_INT < 26) {
             val app = context.applicationContext
             Handler(Looper.getMainLooper()).postDelayed({ dismissCall(app, id) }, timeout)
         }
+        return true
     }
 
     fun dismissCall(context: Context, id: String) {
@@ -133,10 +144,9 @@ internal object InboxNotifications {
             .forEach { manager.cancel(it.tag, it.id) }
     }
 
-    fun message(context: Context, login: InboxSession, kind: String, room: Int, name: String, body: String, avatar: String?) {
+    fun message(context: Context, login: InboxSession, kind: String, room: Int, name: String, body: String, avatar: String?): Boolean {
+        if (!canNotify(context, MESSAGES)) return false
         val manager = NotificationManagerCompat.from(context)
-        if (!manager.areNotificationsEnabled()) return
-        channels(context)
         val tag = "edgechat:$kind:$room"
         val text = body.trim().take(180).ifBlank {
             context.getString(if (kind == "dm") R.string.direct_message else R.string.group_message)
@@ -149,20 +159,26 @@ internal object InboxNotifications {
             .setAutoCancel(true).setPriority(NotificationCompat.PRIORITY_HIGH)
         val version = java.util.UUID.randomUUID().toString()
         builder.extras.putString("edgechatVersion", version)
-        manager.notify(tag, NOTIFICATION_ID, builder.build())
-        if (avatar.isNullOrBlank() || !avatar.startsWith("/files/") || avatar.length > 1024) return
+        try {
+            manager.notify(tag, NOTIFICATION_ID, builder.build())
+        } catch (_: SecurityException) {
+            return false
+        }
+        if (avatar.isNullOrBlank() || !avatar.startsWith("/files/") || avatar.length > 1024) return true
         val app = context.applicationContext
         images.execute {
             val icon = runCatching { loadAvatar(login.origin, avatar) }.getOrNull() ?: return@execute
             // Never resurrect a dismissed message or overwrite a newer message from this room.
             synchronized(NativeInbox) {
-                if (NativeInbox.session(app)?.key != login.key) return@execute
+                val current = NativeInbox.session(app) ?: return@execute
+                if (current.key != login.key || (kind == "dm" && current.huawei?.preview == false)) return@execute
                 val active = app.getSystemService(NotificationManager::class.java).activeNotifications
                 if (active.any { it.tag == tag && it.notification.extras.getString("edgechatVersion") == version }) {
                     manager.notify(tag, NOTIFICATION_ID, builder.setOnlyAlertOnce(true).setLargeIcon(icon).build())
                 }
             }
         }
+        return true
     }
 
     private fun loadAvatar(origin: String, path: String): Bitmap? {
