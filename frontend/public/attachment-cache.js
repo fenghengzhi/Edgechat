@@ -111,8 +111,12 @@ export async function cachedAttachment(request, owner, download, store = deviceC
   const requested = request.headers.get('range');
   const save = (index, bytes) => write(part(index), bytes);
 
-  if (!meta) {
+  // An explicit retry asks for a complete fresh response, even if an earlier
+  // aborted media request left a few cached blocks. Keep ordinary seeks local.
+  const refresh = request.cache === 'reload' && !requested && !request.destination;
+  if (!meta || refresh) {
     const response = await download(request);
+    if (meta && denied(response.status)) await purge();
     const info = fileInfo(response);
     if (!info) return response;
     const { start, end, size, type, disposition } = info;

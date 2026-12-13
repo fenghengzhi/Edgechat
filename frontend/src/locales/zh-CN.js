@@ -139,6 +139,8 @@ export default {
   "settings.android.huaweiUnavailable": "此设备目前无法使用华为推送。请检查 HMS Core。",
   "settings.android.huaweiToken": "未能注册华为推送。请检查网络和 HMS Core 后重试。",
   "settings.android.offline": "如需离线推送，请安装 ntfy，在 ntfy 设置中开启 UnifiedPush 并使用默认服务器 ntfy.sh。EdgeChat 进程被回收后，ntfy 可转发加密的私信和来电提醒。",
+  "attachments.loadingVideo": "正在重新加载视频…",
+  "attachments.videoFailed": "视频加载失败，请重试或打开下方原文件。",
   "attachments.saveFailed": "附件保存失败，请检查网络和存储空间后重试。",
   "settings.android.registered": "已连接 ntfy，离线推送已开启。",
   "settings.android.waiting": "正在等待 ntfy 确认订阅…",

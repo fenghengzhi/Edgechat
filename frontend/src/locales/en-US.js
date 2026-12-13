@@ -173,6 +173,8 @@ export default {
   "settings.android.huaweiUnavailable": "Huawei Push is unavailable on this device. Check HMS Core.",
   "settings.android.huaweiToken": "Could not register for Huawei Push. Check your connection and HMS Core, then try again.",
   "settings.android.offline": "For optional offline alerts, install ntfy, enable UnifiedPush in its settings and keep the default server ntfy.sh. If Android reclaims EdgeChat's process, ntfy can forward encrypted private message and call alerts.",
+  "attachments.loadingVideo": "Reloading video…",
+  "attachments.videoFailed": "Could not play this video. Retry or open the original below.",
   "attachments.saveFailed": "Could not save the attachment. Check your connection and available storage, then try again.",
   "settings.android.registered": "Offline alerts are active with ntfy.",
   "settings.android.waiting": "Waiting for ntfy to confirm the subscription…",

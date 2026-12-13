@@ -6,6 +6,7 @@ import { t } from '../../i18n.js';
 import { isPdfAttachment, isPreviewableImageAttachment, isVideoAttachment } from './attachment-utils.js';
 import { isAudioAttachment } from '../../voice-message.js';
 import FileAttachmentCard from './FileAttachmentCard.vue';
+import VideoAttachment from './VideoAttachment.vue';
 import VoiceMessage from './VoiceMessage.vue';
 
 const props = defineProps({
@@ -22,7 +23,6 @@ const isImage = computed(() => isPreviewableImageAttachment(props.attachment));
 const isAudio = computed(() => isAudioAttachment(props.attachment));
 const isVideo = computed(() => isVideoAttachment(props.attachment));
 const isPdf = computed(() => isPdfAttachment(props.attachment));
-const mediaFailed = ref(false);
 const displayName = computed(() => props.attachment?.name || t('attachments.fallback'));
 const openOriginalLabel = computed(() => t('attachments.openOriginalNamed', { name: displayName.value }));
 const attachmentUrl = computed(() => api.getFileUrl(props.attachment?.key || props.attachment?.url));
@@ -49,7 +49,6 @@ watch(
   () => props.attachment?.key || props.attachment?.url,
   () => {
     imageFailed.value = false;
-    mediaFailed.value = false;
   }
 );
 </script>
@@ -115,17 +114,13 @@ watch(
     </template>
 
     <template v-else-if="isVideo || isPdf">
-      <!-- biome-ignore lint/a11y/useMediaCaption: Uploaded files do not include caption tracks. -->
-      <video
-        v-if="isVideo && !mediaFailed"
-        class="message-attachment__video"
+      <VideoAttachment
+        v-if="isVideo"
+        :key="attachmentUrl"
         :src="attachmentUrl"
-        controls
-        playsinline
-        preload="metadata"
-        :aria-label="displayName"
-        @error="mediaFailed = true"
-      ></video>
+        :size="attachment.size"
+        :name="displayName"
+      />
       <!-- biome-ignore lint/a11y/useIframeTitle: Vue binds the attachment filename as the title. -->
       <iframe
         v-else-if="isPdf"

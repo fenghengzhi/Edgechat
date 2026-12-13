@@ -12,6 +12,7 @@ export async function serveDirectFile(env, key, meta, request: Request, disposit
   const secret = await openFileKey(env, object.customMetadata?.filekey, key);
   const headers = {
     'content-type': meta.contentType || 'application/octet-stream', 'content-disposition': disposition,
+    'x-edgechat-size': String(meta.size),
     'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff',
     'content-security-policy': "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'",
   };

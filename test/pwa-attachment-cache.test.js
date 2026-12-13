@@ -140,3 +140,21 @@ test('token URLs, public avatars and different accounts do not share cache entri
   assert.deepEqual(new Uint8Array(await (await get()).arrayBuffer()), source);
   assert.equal(gets.length, 5);
 });
+
+test('explicit full-video retry replaces cached bytes and respects revoked access', async t => {
+  const { get, source, entries, store } = fixture(t, { size: 4 });
+  await (await get()).arrayBuffer();
+  const retry = new Request(`${url}?token=${token}`, { cache: 'reload' });
+  const fresh = new Uint8Array(source).fill(42);
+  const response = await cachedAttachment(retry, owner, async request => {
+    assert.equal(request.headers.get('range'), null);
+    return new Response(fresh, { headers: {
+      'content-type': 'video/mp4', 'content-disposition': 'inline', 'x-edgechat-size': '4',
+    } });
+  }, store);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), fresh);
+  assert.deepEqual(new Uint8Array(await (await get()).arrayBuffer()), fresh);
+  const denied = await cachedAttachment(retry, owner, async () => new Response(null, { status: 403 }), store);
+  assert.equal(denied.status, 403);
+  assert.equal(entries.size, 0);
+});

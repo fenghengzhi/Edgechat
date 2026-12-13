@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { MAX_VIDEO_BLOB_BYTES, readVideoBlob } from '../frontend/src/components/chat/video-source.js';
+
+const url = 'https://chat.test/files/1%2Fvideo';
+const bytes = new Uint8Array([1, 2, 3, 4]);
+
+test('video recovery requests a complete file, reusing cached blocks until explicit retry', async t => {
+  const signal = new AbortController().signal;
+  const fetches = t.mock.method(globalThis, 'fetch', async () =>
+    new Response(bytes, { headers: { 'content-type': 'video/mp4', 'x-edgechat-size': '4' } }));
+  for (const refresh of [false, true]) {
+    const result = await readVideoBlob(url, 0, signal, refresh);
+    assert.equal(result.type, 'video/mp4');
+    assert.deepEqual(new Uint8Array(await result.arrayBuffer()), bytes);
+    const [path, options] = fetches.mock.calls.at(-1).arguments;
+    assert.equal(path, url);
+    assert.equal(options.signal, signal);
+    assert.equal(options.cache, refresh ? 'reload' : 'default');
+    assert.equal(options.referrerPolicy, 'no-referrer');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.headers, undefined);
+  }
+});
+
+test('video recovery rejects HTTP errors, partial bodies, wrong MIME, size mismatch and large files', async t => {
+  let reply;
+  const fetches = t.mock.method(globalThis, 'fetch', async () => reply);
+  await assert.rejects(readVideoBlob(url, MAX_VIDEO_BLOB_BYTES + 1));
+  assert.equal(fetches.mock.callCount(), 0);
+  for (const [status, type, size] of [
+    [403, 'video/mp4', 4], [206, 'video/mp4', 4], [200, 'text/html', 4],
+    [200, 'video/mp4', 5], [200, 'video/mp4', MAX_VIDEO_BLOB_BYTES + 1],
+  ]) {
+    reply = new Response(bytes, { status, headers: { 'content-type': type, 'x-edgechat-size': String(size) } });
+    await assert.rejects(readVideoBlob(url, 0));
+  }
+});

@@ -246,6 +246,8 @@ export default {
   "settings.android.huaweiUnavailable": "此裝置目前無法使用華為推播。請檢查 HMS Core。",
   "settings.android.huaweiToken": "無法註冊華為推播。請檢查網路和 HMS Core 後重試。",
   "settings.android.offline": "如需離線推播，請安裝 ntfy，在 ntfy 設定中開啟 UnifiedPush 並使用預設伺服器 ntfy.sh。EdgeChat 程序被回收後，ntfy 可轉送加密的私訊和來電提醒。",
+  "attachments.loadingVideo": "正在重新載入影片…",
+  "attachments.videoFailed": "影片載入失敗，請重試或開啟下方原始檔案。",
   "attachments.saveFailed": "附件儲存失敗，請檢查網路和儲存空間後重試。",
   "settings.android.registered": "已連接 ntfy，離線推播已開啟。",
   "settings.android.waiting": "正在等待 ntfy 確認訂閱…",
