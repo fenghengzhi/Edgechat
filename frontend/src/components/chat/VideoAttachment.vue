@@ -8,6 +8,7 @@ import { t } from '../../i18n.js';
 import { mediaOwner } from '../../pwa-cache.js';
 import { isDemoMode } from '../../runtime.js';
 import { formatVoiceDuration } from '../../voice-message.js';
+import { openAndroidVideo, prepareAndroidVideo } from './android-video.js';
 import { loadPoster, rememberFrame } from './video-cache.js';
 import { MAX_VIDEO_BLOB_BYTES, readVideoBlob, selectChatVideo, trackVideoRead } from './video-source.js';
 
@@ -32,6 +33,7 @@ async function previewOnly() {
 }
 
 onMounted(() => {
+  if (isCapacitorAndroid && !isDemoMode) void prepareAndroidVideo();
   if (typeof IntersectionObserver === 'undefined') {
     void previewOnly();
     return;
@@ -70,13 +72,17 @@ function start() {
   selectChatVideo(player.value);
   const needsReader = isCapacitorAndroid || !navigator.serviceWorker?.controller;
   if (needsReader && !isDemoMode && getStoredToken() && !(props.size > MAX_VIDEO_BLOB_BYTES)) {
-    void loadLocal();
+    void loadLocal(false, isCapacitorAndroid);
   } else {
     play(props.src, 'stream');
   }
 }
 
-async function loadLocal(refresh = false) {
+function videoSession() {
+  return { native: isCapacitorAndroid, origin: getEdgeChatServerOrigin(), token: getStoredToken(), owner: mediaOwner() };
+}
+
+async function loadLocal(refresh = false, tryStream = false) {
   if (disposed || state.value === 'loading') return;
   release();
   state.value = 'loading';
@@ -85,9 +91,12 @@ async function loadLocal(refresh = false) {
   const untrack = trackVideoRead(player.value, cancel);
   current.signal.addEventListener('abort', untrack, { once: true });
   try {
-    const session = isCapacitorAndroid || !navigator.serviceWorker?.controller ? {
-      native: isCapacitorAndroid, origin: getEdgeChatServerOrigin(), token: getStoredToken(), owner: mediaOwner(),
-    } : null;
+    if (tryStream) {
+      const path = await openAndroidVideo(props.src, videoSession, current.signal).catch(() => null);
+      if (current.signal.aborted) return;
+      if (path) return play(path, 'stream');
+    }
+    const session = isCapacitorAndroid || !navigator.serviceWorker?.controller ? videoSession() : null;
     const blob = await readVideoBlob(props.src, props.size, current.signal, refresh, session);
     if (current.signal.aborted) return;
     objectUrl = URL.createObjectURL(blob);

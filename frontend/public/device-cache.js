@@ -130,6 +130,15 @@ export function cacheUsage(owner) {
     ? { bytes: state.total, limit: state.limit } : null).catch(() => null);
 }
 
+// Look ahead in the small LRU index without reading or decrypting video data.
+export function firstStoredIndex(owner, keys) {
+  return transaction(async db => {
+    if (!matches(db.state, owner)) return -1;
+    const matchesKey = await Promise.all(keys.map(key => read(db.index.getKey(key))));
+    return matchesKey.findIndex(key => key !== undefined);
+  }).catch(() => -1);
+}
+
 export function deleteEntry(owner, key) {
   return transaction(async db => {
     if (!matches(db.state, owner)) return;

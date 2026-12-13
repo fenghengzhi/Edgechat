@@ -31,7 +31,7 @@ export function pauseOtherChatVideos({ target, currentTarget }) {
 
 // The Android WebView has a bundled origin and no web service worker. The
 // same reader is also used if the first web visit precedes SW activation.
-export async function fetchCachedVideo(src, options, { origin, token, owner, native }) {
+export async function fetchCachedVideo(src, options, { origin, token, owner, native }, range = null) {
   const url = new URL(src, origin);
   if (!token || url.origin !== origin || !url.pathname.startsWith('/files/')
     || (url.searchParams.has('token') && url.searchParams.get('token') !== token)) {
@@ -39,9 +39,11 @@ export async function fetchCachedVideo(src, options, { origin, token, owner, nat
   }
   url.search = '';
   url.hash = '';
+  const headers = new Headers({ authorization: `Bearer ${token}` });
+  if (range) headers.set('range', range);
   const request = new Request(url, {
     ...options, mode: native ? 'cors' : 'same-origin', credentials: native ? 'omit' : 'same-origin',
-    headers: { authorization: `Bearer ${token}` },
+    headers, referrerPolicy: 'no-referrer', redirect: 'error',
   });
   const download = directPath.test(url.pathname) ? downloadAttachment : file => fetch(file);
   return cachedAttachment(request, owner, download);

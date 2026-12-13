@@ -91,7 +91,12 @@ async function* capture(response, info, save, from = info.start, to = info.end) 
         }
         const left = Math.max(0, from - offset);
         const right = Math.min(count, to - offset + 1);
-        if (left < right) yield piece.subarray(left, right);
+        if (left < right) {
+          // A transferred stream clones the backing buffer, even for a tiny
+          // view. Don't copy a whole decrypted 8 MiB chunk for each block.
+          const data = piece.subarray(left, right);
+          yield data.buffer.byteLength > BLOCK ? data.slice() : data;
+        }
         position += count;
         offset += count;
       }
@@ -183,8 +188,16 @@ export async function cachedAttachment(request, owner, download, store = deviceC
       if (!probe) throw new Error('该部分附件尚未缓存');
       // Refill a hole up to the current encrypted chunk boundary. Legacy
       // servers may ignore Range and return a full 200 starting at byte zero.
-      const until = Math.min(lastByte(meta.size, Math.floor(range.end / BLOCK)),
+      let until = Math.min(lastByte(meta.size, Math.floor(range.end / BLOCK)),
         (Math.floor(start / CHUNK_BYTES) + 1) * CHUNK_BYTES - 1);
+      // A previous seek can leave a hole immediately before a cached tail.
+      // Stop at that block rather than asking for the entire suffix again.
+      const lookahead = Math.floor(until / BLOCK) - index;
+      if (lookahead > 0 && store.firstStoredIndex) {
+        const following = Array.from({ length: lookahead }, (_, i) => part(index + 1 + i));
+        const hit = await store.firstStoredIndex(owner, following);
+        if (hit >= 0) until = (index + 1 + hit) * BLOCK - 1;
+      }
       const response = await download(networkRequest(request, 'GET', `bytes=${start}-${until}`), saveChunk);
       if (denied(response.status)) await purge();
       const info = fileInfo(response);

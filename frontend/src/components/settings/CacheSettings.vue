@@ -2,10 +2,12 @@
 import { computed, onMounted, ref } from 'vue';
 import { supportsCache, changeLimit, clearLocalCache, usage } from '../../pwa-cache.js';
 import { useI18n } from '../../i18n.js';
+import { prepareAndroidVideo } from '../chat/android-video.js';
 
 const { t } = useI18n();
 const stats = ref(null);
 const busy = ref(false);
+const streaming = ref(null);
 const notice = ref('');
 const sizes = [128, 256, 512, 1024, 2048, 4096].map(size => size * 1024 ** 2);
 const fill = computed(() => Math.min(100, 100 * stats.value.bytes / stats.value.limit));
@@ -29,7 +31,10 @@ async function update(action, message) {
     busy.value = false;
   }
 }
-onMounted(() => update(null, ''));
+onMounted(async () => {
+  void update(null, '');
+  if (!supportsCache) streaming.value = await prepareAndroidVideo();
+});
 
 function resize(event) {
   const value = Number(event.target.value);
@@ -55,6 +60,10 @@ function clear() {
       <div v-if="supportsCache" class="row">
         <span>{{ t('cache.assets') }}</span>
         <strong>{{ format(stats.assets) }}</strong>
+      </div>
+      <div v-else-if="streaming !== null" class="row">
+        <span>{{ t('cache.playback') }}</span>
+        <strong>{{ t(streaming ? 'cache.streaming' : 'cache.buffered') }}</strong>
       </div>
       <label class="row">
         {{ t('cache.limit') }}

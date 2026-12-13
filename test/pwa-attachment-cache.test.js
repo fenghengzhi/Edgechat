@@ -15,6 +15,7 @@ function fixture(t, { size = 3 * MiB + 19, legacy = false } = {}) {
   const entries = new Map();
   const key = (session, name) => `${session.id}:${name}`;
   const store = {
+    async firstStoredIndex(session, names) { return names.findIndex(name => entries.has(key(session, name))); },
     async getEntry(session, name) { return entries.get(key(session, name)) ?? null; },
     async putEntry(session, name, data) {
       assert.doesNotMatch(name, /token|never-store|^https/);
@@ -93,6 +94,13 @@ test('partial responses cache complete blocks and refill missing ranges without 
   assert.deepEqual(new Uint8Array(await seek.arrayBuffer()), source.slice(start, end + 1));
   assert.equal(gets[2], `bytes=${2 * MiB}-${3 * MiB - 1}`);
   assert.equal(entries.has(block), true);
+});
+
+test('seeking back across a cache hole downloads only the gap before a stored video tail', async t => {
+  const { get, source, gets } = fixture(t);
+  await (await get(`bytes=${2 * MiB}-`)).arrayBuffer();
+  assert.deepEqual(new Uint8Array(await (await get()).arrayBuffer()), source);
+  assert.deepEqual(gets, [`bytes=${2 * MiB}-`, `bytes=0-${2 * MiB - 1}`]);
 });
 
 test('legacy 200 responses support range playback even when a block was evicted', async t => {
