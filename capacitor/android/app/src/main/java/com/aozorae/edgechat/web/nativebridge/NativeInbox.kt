@@ -33,6 +33,7 @@ object NativeInbox {
     @Synchronized
     fun configure(context: Context, login: InboxSession?): Boolean {
         val old = session(context)
+        val restoreHuawei = old?.huawei != null && !HuaweiPush.restored(old.key)
         val sameUser = old != null && login != null && old.userId == login.userId &&
             old.origin == login.origin && old.token == login.token
         if (!sameUser) {
@@ -40,7 +41,8 @@ object NativeInbox {
             context.stopService(Intent(context, InboxService::class.java))
             if (old != null) {
                 OfflinePushService.disconnect(context, old)
-                InboxNotifications.clear(context)
+                HuaweiPush.disconnect(context, old)
+                InboxNotifications.clear(context, old.huawei != null)
             }
             ringing = null
             registeredInstance = null
@@ -52,6 +54,9 @@ object NativeInbox {
         if (next != old) replace(context, next)
         if (next.pushInstance.isNotEmpty() && (next != old || registeredInstance != next.pushInstance)) {
             runCatching { OfflinePushService.register(context, next) }
+        }
+        if (next.huawei != null && (next != old || restoreHuawei)) {
+            HuaweiPush.refresh(context, next, restoreHuawei)
         }
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
         return InboxService.start(context)
@@ -71,9 +76,22 @@ object NativeInbox {
             OfflinePushService.disconnect(context, old)
             return
         }
-        val next = old.copy(pushInstance = old.pushInstance.ifBlank { UUID.randomUUID().toString() })
+        val next = old.copy(pushInstance = old.pushInstance.ifBlank { UUID.randomUUID().toString() }, huawei = null)
         replace(context, next)
+        HuaweiPush.disconnect(context, old)
         OfflinePushService.register(context, next)
+    }
+
+    // Ignore a delayed callback from an earlier login or a superseded registration.
+    @Synchronized
+    internal fun setHuawei(context: Context, source: InboxSession, value: HuaweiSubscription?): InboxSession? {
+        val old = session(context) ?: return null
+        if (old.key != source.key || old.huawei != source.huawei) return null
+        val next = if (value == null) old.copy(huawei = null)
+            else old.copy(huawei = value, pushInstance = "", endpoint = "")
+        if (next != old) replace(context, next)
+        if (value != null && old.pushInstance.isNotBlank()) OfflinePushService.disconnect(context, old)
+        return next
     }
 
     @Synchronized
@@ -95,6 +113,9 @@ object NativeInbox {
     fun dismissCall(context: Context, id: String, ended: Boolean = false) {
         if (id.isEmpty()) return
         if (ended) remember("ended:$id")
+        if (session(context)?.huawei != null && (ringing == null || ringing == id)) {
+            HuaweiNotification.dismissCall(context)
+        }
         if (ringing == id) ringing = null
         InboxNotifications.dismissCall(context, id)
     }
@@ -149,7 +170,7 @@ object NativeInbox {
     }
 
     @Synchronized
-    fun incoming(context: Context, login: InboxSession, event: JSONObject, name: String) {
+    fun incoming(context: Context, login: InboxSession, event: JSONObject, name: String, viaHuawei: Boolean = false) {
         if (session(context)?.key != login.key) return
         val id = event.optString("callId")
         val room = event.optInt("roomId")
@@ -158,6 +179,7 @@ object NativeInbox {
         if (room <= 0 || login.muted("dm", room) || name.isBlank() || media !in setOf("audio", "video")) return
         if (!id.matches(Regex("[a-fA-F0-9-]{36}")) || expires <= System.currentTimeMillis()) return
         if (ringing == id || "ended:$id" in recent) return
+        if (!viaHuawei && login.huawei?.registered == true && !resumed) return
         ringing?.let { dismissCall(context, it, ended = true) }
         ringing = id
         InboxNotifications.incoming(context, login, room, id, name, media, expires)
@@ -165,8 +187,9 @@ object NativeInbox {
 
     @Synchronized
     fun message(context: Context, login: InboxSession, kind: String, roomId: Int, messageId: Long,
-                title: String, body: String, avatar: String?) {
+                title: String, body: String, avatar: String?, viaHuawei: Boolean = false) {
         if (session(context)?.key != login.key || roomId <= 0 || kind !in setOf("dm", "public", "private")) return
+        if (!viaHuawei && kind == "dm" && login.huawei?.registered == true && !resumed) return
         if (!recordMessage(context, roomId, messageId)) return
         InboxNotifications.message(context, login, kind, roomId, title, body, avatar)
     }

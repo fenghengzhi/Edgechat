@@ -231,3 +231,4 @@ jobs:
     uses: ./.github/workflows/update-production.yml
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      HUAWEI_PUSH_BOOTSTRAP: ${{ secrets.HUAWEI_PUSH_BOOTSTRAP }}

@@ -10,12 +10,26 @@ if (signingPropertiesFile.exists()) {
 }
 def edgechatVersionCode = (project.findProperty('edgechatVersionCode') ?: '1').toInteger()
 def edgechatVersionName = project.findProperty('edgechatVersionName') ?: new JsonSlurper().parse(rootProject.file('../../package.json')).version
+// Only the public APP ID is needed for single-sender Push Kit. Never package
+// the server's OAuth secret or a raw AppGallery Connect configuration file.
+def huaweiAppId = providers.environmentVariable('HUAWEI_APP_ID').getOrElse('').trim()
+if (huaweiAppId && !(huaweiAppId ==~ /[0-9]{1,32}/)) {
+    throw new GradleException("HUAWEI_APP_ID must be a numeric Huawei APP ID")
+}
 
 android {
     namespace = "com.aozorae.edgechat.web"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.aozorae.edgechat.web"
+        if (huaweiAppId) {
+            applicationId "com.fenghengzhi.edgechat"
+            manifestPlaceholders.huaweiAppId = huaweiAppId
+        } else {
+            applicationId "com.aozorae.edgechat.web"
+        }
+        resValue 'string', 'package_name', applicationId
+        resValue 'string', 'custom_url_scheme', applicationId
+        resValue 'string', 'huawei_app_id', huaweiAppId
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode edgechatVersionCode
@@ -25,6 +39,13 @@ android {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    sourceSets {
+        main.java.srcDir(huaweiAppId ? 'src/huawei/java' : 'src/standard/java')
+        if (huaweiAppId) {
+            debug.manifest.srcFile 'src/huawei/AndroidManifest.xml'
+            release.manifest.srcFile 'src/huawei/AndroidManifest.xml'
         }
     }
     signingConfigs {
@@ -56,12 +77,21 @@ android {
 }
 
 repositories {
+    if (huaweiAppId) {
+        exclusiveContent {
+            forRepository {
+                maven { url = uri('https://developer.huawei.com/repo/') }
+            }
+            filter { includeGroupByRegex 'com[.]huawei[.].+' }
+        }
+    }
     flatDir{
         dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
     }
 }
 
 dependencies {
+    if (huaweiAppId) implementation 'com.huawei.hms:push:6.13.0.302'
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"

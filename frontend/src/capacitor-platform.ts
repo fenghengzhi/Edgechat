@@ -40,6 +40,14 @@ type NativeNotification = {
 };
 
 interface EdgeChatNativePlugin {
+	huaweiPush(options: { enabled?: boolean; preview?: boolean }): Promise<{
+		available: boolean;
+		configured: boolean;
+		requested: boolean;
+		registered: boolean;
+		preview: boolean;
+		error: "" | "token" | "configuration" | "network" | "registration" | "notifications";
+	}>;
 	configureInbox(options: {
 		enabled: boolean;
 		userId?: number;
@@ -121,6 +129,10 @@ export function dismissNativeCall(callId: string) {
 
 export function nativeOfflinePush(enabled?: boolean) {
 	return EdgeChatNative.offlinePush({ enabled });
+}
+
+export function nativeHuaweiPush(options: { enabled?: boolean; preview?: boolean } = {}) {
+	return EdgeChatNative.huaweiPush(options);
 }
 
 export function clearNativeInbox() {

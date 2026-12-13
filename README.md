@@ -237,7 +237,9 @@ APK 内置 Vue 前端，包名为 `com.aozorae.edgechat.web`。支持一对一�
 - 发布：推送 `android-v*` 标签或手动运行 `Android Release`，使用四个 `ANDROID_KEYSTORE_*` Secrets 构建签名 APK/AAB。
 - 服务切换：退出登录后可以修改地址；切换实例时自动清理旧实例令牌。
 
-在设置中开启「消息和来电通知」后，后台连接会显示常驻通知。若希望进程被回收后仍能收到私信和来电提醒，可选装 [ntfy](https://ntfy.sh/)，在 ntfy 设置中开启 UnifiedPush，保留默认服务器 `ntfy.sh`，再回到 EdgeChat 启用离线推送。服务端需已启用 Web Push。提醒内容经过加密，系统强行停止或省电限制可能阻止送达。
+支持安装 APK 且具备 HMS Core 的华为手机，可从同一次构建下载并解压 `edgechat-huawei`，安装签名版 `edgechat-huawei.apk`。华为版使用独立包名 `com.fenghengzhi.edgechat`，首次使用需重新登录。进入「设置 → 消息和来电通知」，允许通知并选择「启用华为推送」。进程被回收后，系统可显示私信和语音、视频来电提醒，无需 ntfy。默认只提示通知类型。开启昵称和预览后，华为可以读取这部分文字。
+
+后台连接会显示常驻通知。其他设备可选装 [ntfy](https://ntfy.sh/)，在 ntfy 设置中开启 UnifiedPush 并保留默认服务器 `ntfy.sh`，再回到 EdgeChat 启用离线推送。此方式需服务端配置 Web Push。每台设备只选一种离线推送方式，系统强行停止、通知权限或省电设置可能影响送达。
 
 旧版 Jetpack Compose 客户端已退役。服务端继续提供 `/api/v1`。
 

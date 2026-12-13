@@ -191,6 +191,13 @@ class EdgeChatNativePlugin : Plugin() {
     }
 
     @PluginMethod
+    fun huaweiPush(call: PluginCall) {
+        HuaweiPush.settings(context.applicationContext, call.getBoolean("enabled"), call.getBoolean("preview")) {
+            call.resolve(it)
+        }
+    }
+
+    @PluginMethod
     fun offlinePush(call: PluginCall) {
         try {
             val available = OfflinePushService.available(context)

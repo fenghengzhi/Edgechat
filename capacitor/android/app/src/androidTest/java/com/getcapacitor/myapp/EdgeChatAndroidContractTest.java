@@ -32,12 +32,12 @@ import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class EdgeChatAndroidContractTest {
-    private static final String APPLICATION_ID = "com.aozorae.edgechat.web";
 
     @Test
     public void appUsesProductionApplicationIdAndDeclaresAudioPermissions() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        assertEquals(APPLICATION_ID, context.getPackageName());
+        String appId = context.getString(com.aozorae.edgechat.web.R.string.huawei_app_id);
+        assertEquals(appId.isEmpty() ? "com.aozorae.edgechat.web" : "com.fenghengzhi.edgechat", context.getPackageName());
 
         PackageInfo packageInfo = context.getPackageManager().getPackageInfo(
             context.getPackageName(),

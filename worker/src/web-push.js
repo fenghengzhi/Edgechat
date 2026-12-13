@@ -3,6 +3,7 @@ import { decryptSecretValue, encryptSecretValue } from './encryption.js';
 import { ApiError } from './errors.js';
 import { activeUserSql } from './user-status.js';
 import { hashOpaqueToken } from './mobile-session.js';
+import { createHuaweiSender, huaweiAppId, huaweiEndpointId } from './huawei-push.js';
 import { publicFileUrl } from './utils.js';
 import { normalizeContentType } from './attachment-metadata.js';
 import { createMessageMarkdownParser, markdownToPlainText } from '../../shared/message-markdown.ts';
@@ -88,6 +89,13 @@ function subscriptionContext(userId, endpointId) {
   return `web-push:${userId}:${endpointId}`;
 }
 
+function mutedRooms(muted = []) {
+  if (!Array.isArray(muted) || muted.length > 1024 || !muted.every(id => Number.isSafeInteger(id) && id > 0)) {
+    throw new ApiError('静音会话列表无效', 400);
+  }
+  return [...new Set(muted)];
+}
+
 async function validateSubscription(body) {
   const endpoint = validatedEndpoint(body?.endpoint);
   try {
@@ -98,15 +106,12 @@ async function validateSubscription(body) {
   } catch {
     throw new ApiError('推送订阅密钥无效', 400);
   }
-  const muted = body.mutedDmRoomIds ?? [];
-  if (!Array.isArray(muted) || muted.length > 1024 || !muted.every(id => Number.isSafeInteger(id) && id > 0)) {
-    throw new ApiError('静音会话列表无效', 400);
-  }
+  const mutedDmRoomIds = mutedRooms(body.mutedDmRoomIds ?? []);
   const expirationTime = body.expirationTime ?? null;
   if (expirationTime !== null && (!Number.isFinite(expirationTime) || expirationTime <= Date.now())) {
     throw new ApiError('推送订阅已失效', 400);
   }
-  return { endpoint, expirationTime, keys: { p256dh: body.keys.p256dh, auth: body.keys.auth }, mutedDmRoomIds: [...new Set(muted)] };
+  return { endpoint, expirationTime, keys: { p256dh: body.keys.p256dh, auth: body.keys.auth }, mutedDmRoomIds };
 }
 
 async function sessionExpiry(env, session) {
@@ -122,23 +127,62 @@ async function sessionExpiry(env, session) {
 export async function savePushSubscription(env, session, body) {
   if (!pushConfig(env)) throw new ApiError('服务器尚未配置 Web Push', 503);
   const subscription = await validateSubscription(body);
-  const [endpointId, sessionHash, expiry] = await Promise.all([
-    hashOpaqueToken(subscription.endpoint), hashOpaqueToken(session.token), sessionExpiry(env, session),
-  ]);
+  await storeSubscription(env, session, await hashOpaqueToken(subscription.endpoint), subscription);
+}
+
+async function boundHuaweiDevice(env, session, endpointId, instance) {
+  const row = await env.DB.prepare(`SELECT endpoint_id, subscription FROM web_push_subscriptions
+    WHERE endpoint_id = ? AND user_id = ? AND session_hash = ?`)
+    .bind(endpointId, session.userId, await hashOpaqueToken(session.token)).first();
+  if (!row) return null;
+  const stored = JSON.parse(await decryptSecretValue(env, row.subscription, subscriptionContext(session.userId, endpointId)));
+  return stored.provider === 'huawei' && stored.instance === instance ? row : null;
+}
+
+export async function saveHuaweiSubscription(env, session, body) {
+  const appId = huaweiAppId(env);
+  if (!appId) throw new ApiError('服务器尚未配置华为推送', 503);
+  if (body?.appId !== appId) throw new ApiError('华为应用 ID 与服务器不匹配', 400);
+  const { token, previousToken, instance, preview = false } = body;
+  if (typeof preview !== 'boolean') throw new ApiError('华为推送预览选项无效', 400);
+  const endpointId = await huaweiEndpointId(token, instance);
+  const previous = previousToken && previousToken !== token
+    ? await boundHuaweiDevice(env, session, await huaweiEndpointId(previousToken, instance), instance) : null;
+  await storeSubscription(env, session, endpointId, {
+    provider: 'huawei', appId, token, instance, preview, mutedDmRoomIds: mutedRooms(body.mutedDmRoomIds),
+  }, previous);
+}
+
+export async function removeHuaweiSubscription(env, session, body) {
+  const endpointId = await huaweiEndpointId(body?.token, body?.instance);
+  const row = await boundHuaweiDevice(env, session, endpointId, body.instance);
+  if (row) await env.DB.prepare('DELETE FROM web_push_subscriptions WHERE endpoint_id = ? AND subscription = ?')
+    .bind(endpointId, row.subscription).run();
+}
+
+async function storeSubscription(env, session, endpointId, subscription, previous = null) {
+  const [sessionHash, expiry] = await Promise.all([hashOpaqueToken(session.token), sessionExpiry(env, session)]);
   const sealed = await encryptSecretValue(env, JSON.stringify(subscription), subscriptionContext(session.userId, endpointId));
   const validUntil = Math.floor(Math.min(expiry, subscription.expirationTime ?? expiry));
-  // Remove expired devices and enforce the per-account cap atomically even for concurrent registrations.
+  // A rotated HMS token replaces its exact previous subscription in the same
+  // transaction. An ownership conflict must leave the old binding intact.
   const [, write] = await env.DB.batch([
-    env.DB.prepare('DELETE FROM web_push_subscriptions WHERE user_id = ? AND (session_version != ? OR valid_until <= ?)')
-      .bind(session.userId, session.sessionVersion, Date.now()),
+    env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE
+      (user_id = ?1 AND (session_version != ?2 OR valid_until <= ?3)) OR (endpoint_id = ?4 AND valid_until <= ?3)`)
+      .bind(session.userId, session.sessionVersion, Date.now(), endpointId),
     env.DB.prepare(`INSERT INTO web_push_subscriptions
       (endpoint_id, user_id, session_hash, session_version, valid_until, subscription, device_session_id)
       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE (SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?2) < ?8
         OR EXISTS (SELECT 1 FROM web_push_subscriptions WHERE endpoint_id = ?1 AND user_id = ?2)
+        OR EXISTS (SELECT 1 FROM web_push_subscriptions WHERE endpoint_id = ?9 AND subscription = ?10 AND user_id = ?2)
       ON CONFLICT(endpoint_id) DO UPDATE SET session_hash = excluded.session_hash, session_version = excluded.session_version,
         valid_until = excluded.valid_until, subscription = excluded.subscription, device_session_id = excluded.device_session_id
         WHERE user_id = excluded.user_id`)
-      .bind(endpointId, session.userId, sessionHash, session.sessionVersion, validUntil, sealed, session.deviceSessionId ?? null, maxDevices),
+      .bind(endpointId, session.userId, sessionHash, session.sessionVersion, validUntil, sealed, session.deviceSessionId ?? null,
+        maxDevices, previous?.endpoint_id ?? null, previous?.subscription ?? null),
+    ...(previous ? [env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE endpoint_id = ? AND subscription = ?
+      AND EXISTS (SELECT 1 FROM web_push_subscriptions WHERE endpoint_id = ? AND subscription = ?)`)
+      .bind(previous.endpoint_id, previous.subscription, endpointId, sealed)] : []),
   ]);
   if (!write.meta.changes) throw new ApiError('该推送订阅已绑定其他账号或设备数量已达上限', 409);
 }
@@ -163,9 +207,11 @@ export async function removeSessionPushSubscriptions(env, session) {
     .bind(session.userId, await hashOpaqueToken(session.token), session.deviceSessionId ?? null).run();
 }
 
-async function deliver(env, row, event, vapid, send) {
+async function deliver(env, row, event, vapid, send, huawei) {
   const subscription = JSON.parse(await decryptSecretValue(env, row.subscription, subscriptionContext(row.user_id, row.endpoint_id)));
   if (subscription.mutedDmRoomIds.includes(event.roomId)) return;
+  if (subscription.provider === 'huawei') return huawei?.(row, subscription, event);
+  if (!vapid) return;
   const endpoint = validatedEndpoint(subscription.endpoint);
   const ttl = Math.min(3600, Math.floor((Math.min(row.valid_until, event.expiresAt ?? Infinity) - Date.now()) / 1000));
   if (ttl < 1) return;
@@ -186,7 +232,8 @@ async function deliver(env, row, event, vapid, send) {
 
 export async function notifyDmDevices(env, senderId, event, send = fetch) {
   const vapid = pushConfig(env);
-  if (!vapid) return;
+  const huawei = createHuaweiSender(env, send);
+  if (!vapid && !huawei) return;
   try {
     const { results } = await env.DB.prepare(`SELECT p.*, author.display_name, author.username, author.avatar_key FROM channels c
       JOIN channel_members sender ON sender.channel_id = c.id AND sender.user_id = ?2
@@ -204,7 +251,7 @@ export async function notifyDmDevices(env, senderId, event, send = fetch) {
       .bind(event.roomId, senderId, Date.now(), maxDevices).all();
     if (!results.length) return;
     const payload = notificationPayload(event, results[0]);
-    const deliveries = await Promise.allSettled(results.map(row => deliver(env, row, payload, vapid, send)));
+    const deliveries = await Promise.allSettled(results.map(row => deliver(env, row, payload, vapid, send, huawei)));
     if (deliveries.some(result => result.status === 'rejected')) console.warn('web_push_delivery_failed');
   } catch {
     // Endpoints and message data must never appear in logs or interrupt a committed message/call.

@@ -8,6 +8,20 @@ const release = read("../.github/workflows/android-release.yml");
 const worker = read("../.github/workflows/deploy-worker.yml");
 const demo = read("../.github/workflows/deploy-demo.yml");
 
+test("the fork signs a separate Huawei release only on trusted master builds", () => {
+	const huawei = ci.slice(ci.indexOf("- name: Build the Huawei APK"));
+	assert.equal(huawei.match(/if: github\.repository == 'fenghengzhi\/Edgechat' && github\.ref == 'refs\/heads\/master' && github\.event_name != 'pull_request'/g)?.length, 3);
+	assert.match(huawei, /HUAWEI_APP_ID: '\d+'/);
+	assert.match(huawei, /-PedgechatVersionCode="\$GITHUB_RUN_NUMBER"/);
+	assert.match(huawei, /com\.fenghengzhi\.edgechat/);
+	assert.match(huawei, /apksigner" verify --print-certs/);
+	assert.match(huawei, /"\$digest" == '[0-9a-f]{64}'/);
+	assert.match(huawei, /name: edgechat-huawei\n/);
+	assert.ok(huawei.indexOf(":app:assembleRelease") < huawei.indexOf("secrets.HUAWEI_KEYSTORE_BASE64"));
+	assert.doesNotMatch(huawei, /HUAWEI_CLIENT_SECRET|CLOUDFLARE_API_TOKEN/);
+	assert.doesNotMatch(huawei.slice(huawei.indexOf("path: |")), /keystore|\.p12|properties/i);
+});
+
 test("Android release signs and publishes the primary Capacitor client", () => {
 	for (const secret of [
 		"ANDROID_KEYSTORE_BASE64",

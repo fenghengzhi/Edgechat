@@ -14,6 +14,15 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class HuaweiSubscription(
+    val instance: String = UUID.randomUUID().toString(),
+    val preview: Boolean = false,
+    val token: String = "",
+) {
+    val registered get() = token.isNotBlank()
+    override fun toString() = "HuaweiSubscription(registered=$registered)"
+}
+
 data class InboxSession(
     val origin: String,
     val userId: Int,
@@ -22,6 +31,7 @@ data class InboxSession(
     val key: String = UUID.randomUUID().toString(),
     val pushInstance: String = "",
     val endpoint: String = "",
+    val huawei: HuaweiSubscription? = null,
 ) {
     init {
         val url = origin.toHttpUrl()
@@ -60,6 +70,10 @@ internal object InboxStorage {
         val payload = JSONObject().put("origin", session.origin).put("user", session.userId)
             .put("token", session.token).put("muted", JSONArray(session.mutedRooms))
             .put("key", session.key).put("instance", session.pushInstance).put("endpoint", session.endpoint)
+        session.huawei?.let {
+            payload.put("huawei", JSONObject().put("instance", it.instance).put("token", it.token)
+                .put("preview", it.preview))
+        }
         val cipher = Cipher.getInstance(CIPHER)
         cipher.init(Cipher.ENCRYPT_MODE, secret())
         val bytes = cipher.iv + cipher.doFinal(payload.toString().toByteArray())
@@ -76,7 +90,9 @@ internal object InboxStorage {
             val muted = json.getJSONArray("muted")
             InboxSession(json.getString("origin"), json.getInt("user"), json.getString("token"),
                 (0 until muted.length()).map { muted.getString(it) }.toSet(), json.getString("key"),
-                json.optString("instance"), json.optString("endpoint"))
+                json.optString("instance"), json.optString("endpoint"), json.optJSONObject("huawei")?.let {
+                    HuaweiSubscription(it.getString("instance"), it.optBoolean("preview"), it.optString("token"))
+                })
         }.getOrNull()
     }
 }

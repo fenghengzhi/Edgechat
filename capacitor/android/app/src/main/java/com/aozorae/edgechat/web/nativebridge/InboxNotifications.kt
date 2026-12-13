@@ -36,7 +36,7 @@ internal object InboxNotifications {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .callTimeout(4, TimeUnit.SECONDS).build()
 
-    private fun channels(context: Context) {
+    fun channels(context: Context) {
         if (Build.VERSION.SDK_INT < 26) return
         val manager = context.getSystemService(NotificationManager::class.java)
         val messages = NotificationChannel(MESSAGES, context.getString(R.string.notification_channel_name),
@@ -69,6 +69,7 @@ internal object InboxNotifications {
     }
 
     fun consume(context: Context, intent: Intent?): JSObject? {
+        if (intent != null && intent.action != OPEN) return HuaweiNotification.consume(context, intent)
         if (intent?.action != OPEN) return null
         intent.action = null
         val login = NativeInbox.session(context) ?: return null
@@ -123,9 +124,12 @@ internal object InboxNotifications {
         NotificationManagerCompat.from(context).cancel("edgechat:call:$id", NOTIFICATION_ID)
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context, includeHuawei: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.activeNotifications.filter { it.tag?.startsWith("edgechat:") == true }
+        manager.activeNotifications.filter {
+            it.tag?.startsWith("edgechat:") == true ||
+                (includeHuawei && (it.notification.flags and android.app.Notification.FLAG_FOREGROUND_SERVICE) == 0)
+        }
             .forEach { manager.cancel(it.tag, it.id) }
     }
 

@@ -231,7 +231,9 @@ The APK bundles the Vue frontend and uses the package name `com.aozorae.edgechat
 - Release: push an `android-v*` tag or manually run `Android Release`, using the four `ANDROID_KEYSTORE_*` Secrets to build a signed APK/AAB.
 - Service switching: you can change the address after signing out; switching instances automatically clears the old instance token.
 
-Enable message and call alerts in Settings to maintain a background connection with a persistent notification. To receive encrypted private message and call alerts after Android reclaims the process, optionally install [ntfy](https://ntfy.sh/), enable UnifiedPush with the default server `ntfy.sh`, then enable offline alerts in EdgeChat. This requires Web Push on the server. Force stops and battery restrictions can prevent delivery.
+On Huawei phones with APK support and HMS Core, download the signed `edgechat-huawei` artifact from the same workflow. Its separate package `com.fenghengzhi.edgechat` requires a fresh login. In Settings, enable message and call notifications and then Huawei Push. The system can display private message and voice or video call alerts after Android reclaims the app process. Previews are off by default. Enabling them shares names and preview text with Huawei.
+
+The background connection has a persistent notification. Other devices can optionally install [ntfy](https://ntfy.sh/), enable UnifiedPush with the default server `ntfy.sh`, then enable offline alerts in EdgeChat. This requires Web Push on the server. Choose one offline provider per device. Force stops and battery restrictions can prevent delivery.
 
 The legacy Jetpack Compose client has been retired. The server continues to provide `/api/v1`.
 

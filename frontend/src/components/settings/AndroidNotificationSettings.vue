@@ -1,6 +1,6 @@
 <script setup>
-import { onMounted, onBeforeUnmount, ref } from 'vue';
-import { nativeOfflinePush, openNativeAppSettings } from '../../capacitor-platform.ts';
+import { computed, onMounted, onBeforeUnmount, ref } from 'vue';
+import { nativeHuaweiPush, nativeOfflinePush, openNativeAppSettings } from '../../capacitor-platform.ts';
 import { useBrowserNotifications } from '../../composables/useBrowserNotifications.js';
 import { useI18n } from '../../i18n.js';
 import store from '../../store.js';
@@ -10,57 +10,65 @@ const { t } = useI18n();
 const { notificationsEnabled, notificationPermission, notificationActionLabel, backgroundError,
   syncNotificationPermission, toggleNotifications } = useBrowserNotifications({ userId: store.session.userId });
 const busy = ref(false);
-const provider = ref(null);
+const ntfy = ref(null);
+const huawei = ref(null);
+const enablingHuawei = ref(false);
 const failed = ref(false);
+const huaweiIssue = computed(() => {
+  const state = huawei.value;
+  if (!state?.available) return state?.requested ? 'settings.android.huaweiUnavailable' : '';
+  if (state.error === 'token') return 'settings.android.huaweiToken';
+  if (state.error === 'notifications') return 'settings.android.failed';
+  if (state.error === 'network' || state.error === 'registration') return 'settings.push.saveFailed';
+  if (!state.configured || state.error === 'configuration') return 'settings.android.huaweiConfig';
+  return '';
+});
 let timer;
 let disposed = false;
 
-async function refresh() {
-  try {
-    await syncNotificationPermission();
-    provider.value = await nativeOfflinePush();
-    if (provider.value?.registered && provider.value.available) failed.value = false;
-  } catch {
-    failed.value = true;
-  }
-}
-
-function waitForRegistration() {
-  if (disposed || !provider.value?.requested || provider.value.registered || !provider.value.available) return;
-  // The distributor confirms registration asynchronously, outside the WebView.
-  let attempts = 0;
-  timer = setInterval(async () => {
-    await refresh();
-    if (provider.value?.registered || ++attempts >= 10) {
-      clearInterval(timer);
-      failed.value = !provider.value?.registered;
-    }
-  }, 1500);
-}
-
-async function change(action) {
+async function refresh(change = {}, attempts = 0) {
+  if (disposed || busy.value) return;
+  clearTimeout(timer);
   busy.value = true;
+  enablingHuawei.value = change.huawei?.enabled === true;
   failed.value = false;
-  clearInterval(timer);
   try {
-    await action();
-    await refresh();
-    waitForRegistration();
+    if (change.toggle) await toggleNotifications();
+    else await syncNotificationPermission();
+    if (disposed || !notificationsEnabled.value) {
+      huawei.value = ntfy.value = null;
+      return;
+    }
+
+    // The native bridge switches providers atomically. Read the other one after the change.
+    if (change.ntfy !== undefined) ntfy.value = await nativeOfflinePush(change.ntfy);
+    huawei.value = await nativeHuaweiPush(change.huawei);
+    if (change.ntfy === undefined) ntfy.value = await nativeOfflinePush();
+    if (disposed) return;
+
+    const active = huawei.value.requested ? huawei.value : ntfy.value;
+    if (active.requested && active.available && !active.registered && !active.error && active.configured !== false) {
+      // Both distributors can finish registration outside the WebView.
+      if (attempts >= 10) failed.value = true;
+      else timer = setTimeout(() => refresh({}, attempts + 1), 1500);
+    }
   } catch {
     failed.value = true;
   } finally {
+    enablingHuawei.value = false;
     busy.value = false;
   }
 }
 
+const reload = () => refresh();
 onMounted(() => {
-  void refresh().then(waitForRegistration);
-  window.addEventListener('focus', refresh);
+  void reload();
+  window.addEventListener('focus', reload);
 });
 onBeforeUnmount(() => {
   disposed = true;
-  clearInterval(timer);
-  window.removeEventListener('focus', refresh);
+  clearTimeout(timer);
+  window.removeEventListener('focus', reload);
 });
 </script>
 
@@ -71,22 +79,58 @@ onBeforeUnmount(() => {
     <UiButton v-if="notificationPermission === 'denied'" @click="openNativeAppSettings">
       {{ t('voice.openSettings') }}
     </UiButton>
-    <UiButton v-else :disabled="busy" @click="change(toggleNotifications)">{{ notificationActionLabel }}</UiButton>
+    <UiButton v-else :disabled="busy" @click="refresh({ toggle: true })">{{ notificationActionLabel }}</UiButton>
     <p v-if="backgroundError" role="alert">{{ t('settings.android.failed') }}</p>
     <template v-if="notificationsEnabled">
-      <p>{{ t('settings.android.offline') }}</p>
-      <p v-if="provider?.registered && provider.available" role="status">{{ t('settings.android.registered') }}</p>
-      <p v-else-if="provider?.requested && provider.available && !failed" role="status">{{ t('settings.android.waiting') }}</p>
-      <UiButton v-if="provider?.available || provider?.requested" :disabled="busy"
-        @click="change(() => nativeOfflinePush(!provider.requested))">
-        {{ t(provider.requested ? 'settings.android.disconnect' : 'settings.android.connect') }}
-      </UiButton>
-      <p v-if="failed" role="alert">{{ t('settings.push.saveFailed') }}</p>
+      <p v-if="busy && !huawei" role="status">{{ t('common.loading') }}</p>
+      <template v-if="huawei?.available || huawei?.requested">
+        <h3>{{ t('settings.android.huawei') }}</h3>
+        <p v-if="enablingHuawei" role="status">{{ t('settings.android.huaweiWaiting') }}</p>
+        <p v-else-if="huaweiIssue" role="alert">{{ t(huaweiIssue) }}</p>
+        <p v-else-if="huawei.registered" role="status">{{ t('settings.android.huaweiRegistered') }}</p>
+        <p v-else-if="!huawei.requested">{{ t('settings.android.huaweiHint') }}</p>
+        <p v-else-if="!failed" role="status">{{ t('settings.android.huaweiWaiting') }}</p>
+        <template v-if="huawei.registered && huawei.available">
+          <label>
+            <input type="checkbox" :checked="huawei.preview" :disabled="busy" aria-describedby="huawei-privacy"
+              @click.prevent="refresh({ huawei: { preview: !huawei.preview } })" />
+            {{ t('settings.android.huaweiPreview') }}
+          </label>
+          <p id="huawei-privacy">{{ t('settings.android.huaweiPrivacy') }}</p>
+        </template>
+        <UiButton v-if="!huawei.requested" :disabled="busy"
+          @click="refresh({ huawei: { enabled: true, preview: false } })">
+          {{ t(ntfy?.requested ? 'settings.android.huaweiSwitch' : 'settings.android.huaweiEnable') }}
+        </UiButton>
+        <template v-else>
+          <UiButton v-if="huawei.available && (failed || huaweiIssue) && !huawei.registered" :disabled="busy"
+            @click="refresh({ huawei: { enabled: true } })">{{ t('common.retry') }}</UiButton>
+          <UiButton :disabled="busy" @click="refresh({ huawei: { enabled: false } })">
+            {{ t('settings.android.huaweiDisable') }}
+          </UiButton>
+        </template>
+      </template>
+      <template v-if="ntfy && !huawei?.requested && !enablingHuawei">
+        <p v-if="ntfy.registered && ntfy.available" role="status">{{ t('settings.android.registered') }}</p>
+        <p v-else-if="ntfy.requested && ntfy.available && !failed" role="status">{{ t('settings.android.waiting') }}</p>
+        <p v-else-if="!huawei?.configured || ntfy.requested">{{ t('settings.android.offline') }}</p>
+        <UiButton v-if="ntfy.available && ntfy.requested && failed" :disabled="busy"
+          @click="refresh({ ntfy: true })">{{ t('common.retry') }}</UiButton>
+        <UiButton v-if="ntfy.available || ntfy.requested" :disabled="busy"
+          @click="refresh({ ntfy: !ntfy.requested })">
+          {{ t(ntfy.requested ? 'settings.android.disconnect' : 'settings.android.connect') }}
+        </UiButton>
+      </template>
+      <p v-if="failed && !huaweiIssue" role="alert">{{ t('settings.push.saveFailed') }}</p>
+      <UiButton v-if="failed && !ntfy" :disabled="busy" @click="reload">{{ t('common.retry') }}</UiButton>
     </template>
   </section>
 </template>
 
 <style scoped>
-h2 { margin: 0; font-size: 14px; color: var(--auth-ink, #2c4a6e); }
-p { margin: 10px 0; color: var(--auth-muted, #6b7c93); font-size: 13px; line-height: 1.6; }
+h2, h3, label { margin: 0; font-size: 14px; color: var(--auth-ink, #2c4a6e); }
+h3 { margin-top: 6px; }
+p { margin: 0; color: var(--auth-muted, #6b7c93); font-size: 13px; line-height: 1.6; }
+label { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
+input { width: 18px; height: 18px; accent-color: var(--site-brand, #2d9c97); }
 </style>

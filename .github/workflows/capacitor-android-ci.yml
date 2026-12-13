@@ -4,6 +4,7 @@ on:
     branches: [master, main]
     paths:
       - "frontend/**"
+      - "shared/**"
       - "capacitor/**"
       - "package.json"
       - "package-lock.json"
@@ -12,6 +13,7 @@ on:
   pull_request:
     paths:
       - "frontend/**"
+      - "shared/**"
       - "capacitor/**"
       - "package.json"
       - "package-lock.json"
@@ -60,4 +62,41 @@ jobs:
         with:
           name: edgechat-capacitor-debug
           path: capacitor/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Build the Huawei APK from the same bundled frontend
+        if: github.repository == 'fenghengzhi/Edgechat' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        env:
+          HUAWEI_APP_ID: '120256903'
+        run: |
+          node capacitor/scripts/run-gradle.mjs :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest :app:assembleRelease -PedgechatVersionCode="$GITHUB_RUN_NUMBER"
+      - name: Sign and verify the Huawei APK
+        if: github.repository == 'fenghengzhi/Edgechat' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          HUAWEI_KEYSTORE_BASE64: ${{ secrets.HUAWEI_KEYSTORE_BASE64 }}
+          HUAWEI_KEYSTORE_PASSWORD: ${{ secrets.HUAWEI_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          unsigned=capacitor/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          apk=edgechat-huawei.apk
+          [[ "$("$tools/aapt" dump badging "$unsigned" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")" == 'com.fenghengzhi.edgechat' ]]
+          key="$(mktemp "$RUNNER_TEMP/edgechat-huawei.XXXXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$HUAWEI_KEYSTORE_BASE64" | base64 --decode > "$key"
+          unset HUAWEI_KEYSTORE_BASE64
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass env:HUAWEI_KEYSTORE_PASSWORD --ks-key-alias edgechat --out "$apk" "$unsigned"
+          unset HUAWEI_KEYSTORE_PASSWORD
+          digest="$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          [[ "$digest" == 'ebf7cb0a46f1dd34e2edf23e3f47a1c4727bd3a15ddd7c4851d6081c786375d6' ]]
+          sha256sum "$apk" > SHA256SUMS.txt
+      - name: Upload signed Huawei APK
+        if: github.repository == 'fenghengzhi/Edgechat' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: edgechat-huawei
+          path: |
+            edgechat-huawei.apk
+            SHA256SUMS.txt
           if-no-files-found: error

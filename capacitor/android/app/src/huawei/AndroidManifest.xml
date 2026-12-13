@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <meta-data android:name="com.huawei.hms.client.appid" android:value="appid=${huaweiAppId}" />
+        <meta-data android:name="push_kit_auto_init_enabled" android:value="false" />
+        <!-- Lint checks the highest priority manifest before the merge.
+             Keep these types aligned with the services in src/main. -->
+        <service android:name=".nativebridge.ActiveCallService"
+            android:foregroundServiceType="microphone|camera" tools:replace="android:foregroundServiceType" />
+        <service android:name=".nativebridge.InboxService"
+            android:foregroundServiceType="remoteMessaging" tools:replace="android:foregroundServiceType" />
+        <service
+            android:name="com.aozorae.edgechat.web.nativebridge.HuaweiPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.huawei.push.action.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

@@ -17,6 +17,16 @@ npm run build:capacitor
 
 The Debug APK is written to `capacitor/android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Huawei Push Kit
+
+This fork also builds a signed `edgechat-huawei` artifact on trusted pushes to master. Unzip it and install `edgechat-huawei.apk` on a phone that supports Android APKs and HMS Core. The Huawei package `com.fenghengzhi.edgechat` is independent of the standard APK. Sign in again, allow notifications, then enable Huawei Push under message and call settings. No ntfy installation is needed. Switching providers replaces the previous offline subscription for that login.
+
+The Worker uses Huawei notification messages so the system can show an alert when the app process is gone. Huawei receives the device push token, the notification type and opaque routing fields. By default the notification omits names and message text. The preview option sends the sender's name and a short text preview to Huawei for display. Tapping a call opens the app for verification and manual pickup. Force stops, disabled notifications and vendor limits can prevent delivery.
+
+For another deployment, register your own package and SHA-256 **signing certificate** fingerprint in the Huawei Android console and enable Push Kit. Use your own package ID, public APP ID and certificate digest in Gradle and the Android workflow. Set `HUAWEI_APP_ID` to the public numeric identifier for the build. Without it the standard build excludes Huawei SDK dependencies. Keep the two signing secrets `HUAWEI_KEYSTORE_BASE64` and `HUAWEI_KEYSTORE_PASSWORD` in GitHub Actions. The workflow signs with a PKCS#12 key named `edgechat` after Gradle has finished.
+
+On the Worker configure `HUAWEI_APP_ID` and the encrypted secret `HUAWEI_CLIENT_SECRET`. Set `HUAWEI_CLIENT_ID` only if the OAuth client ID differs from the APP ID. Never bundle the OAuth secret with the APK. Only list approved communication categories in `HUAWEI_PUSH_CATEGORIES` (for example `IM,VOIP`). Without approval, leave this unset. For delivery tests send a private message and place audio and video calls from another account while the device is connected and Android has reclaimed the app process. Check that tapping an expired or cancelled invitation cannot start a call.
+
 ## Release
 
 Push an `android-v*` tag or run the GitHub `Android Release` workflow. It restores the signing keystore from the four `ANDROID_KEYSTORE_*` Repository Secrets, then publishes a signed APK, AAB, and `SHA256SUMS.txt`.
