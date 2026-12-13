@@ -8,11 +8,13 @@ import { localizeErrorMessage } from "../localized-error.js";
 import { useAttachmentQueue } from "./useAttachmentQueue.js";
 import { createRoomSnapshotCache } from "../room-snapshot-cache.js";
 import { createMessageOutbox } from "../message-outbox.ts";
+import { cacheEnabled, readSnapshot, removeSnapshot, writeSnapshot } from "../pwa-cache.js";
 
 const WS_CLOSE_UNAUTHORIZED = 4401;
 const WS_CLOSE_FORBIDDEN = 4403;
 const WS_REASON_UNAUTHORIZED = "session_invalid";
 const WS_REASON_FORBIDDEN = "room_forbidden";
+const persistentHistory = { cacheEnabled, readSnapshot, removeSnapshot, writeSnapshot };
 
 export function useChatRoom({
 	activeRoom,
@@ -22,6 +24,7 @@ export function useChatRoom({
 	onRoomActivity = () => {},
 	onRoomAccessRevoked = () => {},
 	roomApi = api,
+	roomCache = persistentHistory,
 	openRoomConnection = connectRoomSocket,
 }) {
 	const messages = ref([]);
@@ -47,6 +50,7 @@ export function useChatRoom({
 	const historyReads = new Set();
 	let displayedRoomKey = "";
 	let snapshotReady = false;
+	let reconnecting = false;
 	let sessionGeneration = 0;
 	let disposed = false;
 
@@ -63,6 +67,7 @@ export function useChatRoom({
 		messages.value = [];
 		pinnedMessage.value = null;
 		snapshotReady = false;
+		reconnecting = false;
 		displayedRoomKey = "";
 		clearMessageHighlight();
 	}
@@ -87,6 +92,26 @@ export function useChatRoom({
 	function saveSnapshot() {
 		if (displayedRoomKey && snapshotReady) {
 			snapshots.set(displayedRoomKey, { messages: messages.value, pinnedMessage: pinnedMessage.value });
+		}
+	}
+
+	function persistSnapshot() {
+		const userId = session.value?.userId;
+		if (!displayedRoomKey || !snapshotReady || !roomCache.cacheEnabled(userId)) return;
+		// Reuse the LRU's bounded, detached copy. Vue proxies cannot go into IndexedDB.
+		saveSnapshot();
+		const snapshot = snapshots.get(displayedRoomKey);
+		const pending = snapshot
+			? roomCache.writeSnapshot(userId, displayedRoomKey, snapshot)
+			: roomCache.removeSnapshot(userId, displayedRoomKey);
+		void pending.catch(() => {});
+	}
+
+	function forgetSnapshot(key) {
+		snapshots.delete(key);
+		const userId = session.value?.userId;
+		if (key && roomCache.cacheEnabled(userId)) {
+			void roomCache.removeSnapshot(userId, key).catch(() => {});
 		}
 	}
 
@@ -163,7 +188,7 @@ export function useChatRoom({
 	}
 
 	function handleRoomAccessRevoked(key = roomKey()) {
-		snapshots.delete(key);
+		forgetSnapshot(key);
 		outbox.clear(key);
 		if (displayedRoomKey === key) {
 			clearRoomState();
@@ -204,12 +229,13 @@ export function useChatRoom({
 		}
 		if (payload.type === "message_deleted") {
 			const messageId = Number(payload.messageId);
+			const redactReply = (message) => Number(message?.replyToMessageId) === messageId
+				? { ...message, replyTo: { id: messageId, deleted: true } }
+				: message;
 			messages.value = messages.value
 				.filter((message) => Number(message.id) !== messageId)
-				.map((message) => Number(message.replyToMessageId) === messageId
-					? { ...message, replyTo: { id: messageId, deleted: true } }
-					: message);
-			if (Number(pinnedMessage.value?.id) === messageId) pinnedMessage.value = null;
+				.map(redactReply);
+			pinnedMessage.value = Number(pinnedMessage.value?.id) === messageId ? null : redactReply(pinnedMessage.value);
 		}
 		if (payload.type === "message_pinned" && payload.message) {
 			pinnedMessage.value = payload.message;
@@ -228,6 +254,7 @@ export function useChatRoom({
 		// HTTP may have captured its snapshot before these socket events arrived.
 		for (const event of read.events) applyMessageEvent(event);
 		snapshotReady = true;
+		persistSnapshot();
 	}
 
 	function handleHistoryError(currentError, key, loginGeneration) {
@@ -250,6 +277,13 @@ export function useChatRoom({
 		},
 		onStatus(event) {
 			wsStatus.value = event.status === "reconnecting" ? "connecting" : event.status;
+			if (event.status === "reconnecting") reconnecting = true;
+			if (event.status === "open" && reconnecting) {
+				reconnecting = false;
+				if (event.key === roomKey() && !loading.value && roomCache.cacheEnabled(session.value?.userId)) {
+					void loadMessages();
+				}
+			}
 		},
 		onClose: handleSocketClose,
 		onMessage(payload, connection) {
@@ -259,6 +293,7 @@ export function useChatRoom({
 			if (["message", "message_deleted", "message_pinned", "message_unpinned"].includes(payload.type)) {
 				for (const read of historyReads) read.events.push(payload);
 				applyMessageEvent(payload);
+				persistSnapshot();
 			}
 			if (payload.type === "message" && payload.message) {
 				applyActiveRoomActivity(payload.message);
@@ -285,7 +320,30 @@ export function useChatRoom({
 		refreshFailed.value = false;
 		error.value = "";
 		try {
-			const payload = await roomApi.getMessages(room.kind, room.id, before);
+			const userId = session.value.userId;
+			const useCache = !before && !append && roomCache.cacheEnabled(userId);
+			if (useCache && !snapshotReady) {
+				const saved = await roomCache.readSnapshot(userId, key).catch(() => null);
+				if (generation !== messageLoadGeneration || roomKey() !== key || !roomCache.cacheEnabled(userId)) return false;
+				if (Array.isArray(saved?.messages)) {
+					messages.value = saved.messages;
+					pinnedMessage.value = saved.pinnedMessage || null;
+					// The socket is already live while the disk read is pending.
+					for (const event of read.events) applyMessageEvent(event);
+					snapshotReady = true;
+					refreshing.value = true;
+					if (read.events.length) persistSnapshot();
+					void nextTick().then(() => {
+						if (generation === messageLoadGeneration) scrollToBottom();
+					});
+				}
+			}
+			// A restored offline session is a local reader, never a network identity.
+			if (session.value?.offline) return snapshotReady;
+			const known = useCache && snapshotReady
+				? { messages: messages.value, pinnedMessage: pinnedMessage.value }
+				: undefined;
+			const payload = await roomApi.getMessages(room.kind, room.id, before, known);
 			if (generation !== messageLoadGeneration || roomKey() !== key) return false;
 			applyHistory(payload, read, append);
 			await nextTick();
@@ -331,7 +389,7 @@ export function useChatRoom({
 
 	function deactivateRoom() {
 		// No active room also covers room deletion; never retain that room's snapshot.
-		snapshots.delete(displayedRoomKey);
+		forgetSnapshot(displayedRoomKey);
 		outbox.clear(displayedRoomKey);
 		clearRoomState();
 		disconnectSocket();
@@ -344,7 +402,7 @@ export function useChatRoom({
 	}
 
 	function connectSocket() {
-		if (!activeRoom.value || disposed || !session.value?.userId) {
+		if (!activeRoom.value || disposed || !session.value?.userId || session.value.offline) {
 			return;
 		}
 		const key = roomKey();
@@ -515,6 +573,7 @@ export function useChatRoom({
 		if (highlightMessage(targetId)) {
 			return true;
 		}
+		if (session.value?.offline) return false;
 
 		const read = { events: [] };
 		historyReads.add(read);
@@ -544,7 +603,7 @@ export function useChatRoom({
 	const stopAttachmentWatch = watch(() => roomKey(), clearAttachments, { flush: "sync" });
 
 	async function loadOlder() {
-		if (loading.value) {
+		if (loading.value || session.value?.offline) {
 			return;
 		}
 		const firstMessage = messages.value[0];

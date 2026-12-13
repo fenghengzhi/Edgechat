@@ -105,7 +105,26 @@ test('authorized attachment download decrypts bytes and disables shared caching'
   assert.equal(response.status, 200);
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), plaintext);
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(response.headers.get('x-edgechat-size'), '4');
   assert.match(response.headers.get('content-disposition'), /%E6%8A%A5%E5%91%8A\.bin/);
+});
+
+test('attachment access probes recheck the current ACL without reading legacy or direct objects', async () => {
+  const app = new Hono();
+  registerUploadRoutes(app);
+  for (const key of ['42/old.jpg', `42/direct-v2/${crypto.randomUUID()}`]) {
+    for (const accessible of [true, false]) {
+      const response = await app.request(
+        `https://edgechat.test/files/${encodeURIComponent(key)}?token=valid-session`,
+        { method: 'HEAD', headers: { 'x-edgechat-file': 'access' } },
+        { DB: fileDb({ accessible }), SESSIONS: sessions, FILES: {} }
+      );
+      assert.equal(response.status, accessible ? 204 : 403);
+      assert.equal(response.headers.get('x-edgechat-file'), accessible ? 'granted' : null);
+      if (accessible) assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(response.body, null);
+    }
+  }
 });
 
 test('unauthorized attachment download is rejected before reading R2', async () => {

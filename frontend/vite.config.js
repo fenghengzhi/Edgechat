@@ -3,13 +3,14 @@ import vue from '@vitejs/plugin-vue';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveBuildMetadata } from './build-metadata.js';
+import { pwaAssets } from './pwa-assets.js';
 
 const dirname = fileURLToPath(new URL('.', import.meta.url));
 const buildMetadata = resolveBuildMetadata();
 
 export default defineConfig({
   root: resolve(dirname),
-  plugins: [vue()],
+  plugins: [vue(), pwaAssets()],
   define: {
     'globalThis.__EDGECHAT_BUILD__': JSON.stringify(buildMetadata),
     'globalThis.__EDGECHAT_DEMO__': 'false'

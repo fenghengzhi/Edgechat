@@ -1,4 +1,31 @@
 import { decryptedResponse } from './attachment-crypto.js';
+import { createAssetCache } from './asset-cache.js';
+import { cachedAttachment } from './attachment-cache.js';
+import { resetCache, tokenId } from './device-cache.js';
+
+const staticBuild = null;
+const publicAssets = createAssetCache(staticBuild, () => resetCache());
+
+// Get the scope from the requesting window rather than a global "last user".
+// This also works after the browser has stopped and restarted the worker.
+async function cacheOwner(event, url) {
+  try {
+    const auth = event.request.headers.get('authorization');
+    const token = auth?.replace(/^Bearer /i, '') || url.searchParams.get('token');
+    const id = event.clientId || event.replacesClientId;
+    const client = id ? await self.clients.get(id) : null;
+    if (!client || client.type !== 'window' || new URL(client.url).origin !== self.location.origin) return null;
+    const { port1, port2 } = new MessageChannel();
+    const owner = await new Promise(resolve => {
+      const finish = value => { clearTimeout(timer); port1.close(); resolve(value); };
+      const timer = setTimeout(() => finish(null), 650);
+      port1.onmessage = message => finish(message.data);
+      client.postMessage({ type: 'edgechat:cache-owner' }, [port2]);
+    });
+    if (!owner || (token && await tokenId(token) !== owner.id)) return null;
+    return owner;
+  } catch { return null; }
+}
 
 async function downloadAttachment(request) {
   const headers = new Headers(request.headers);
@@ -15,12 +42,12 @@ async function downloadAttachment(request) {
   });
 }
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
+self.addEventListener('install', (event) => {
+  event.waitUntil(publicAssets.install().then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(Promise.all([self.clients.claim(), publicAssets.activate()]));
 });
 
 self.addEventListener('fetch', (event) => {
@@ -33,21 +60,20 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Same-origin GET requests, including page navigations, pass through here;
-  // API, uploads and cross-origin requests use the browser's default handling.
   if (url.origin !== self.location.origin) {
     return;
   }
-  if (/^\/files\/\d+(?:%2f|\/)direct-v2(?:%2f|\/)[a-f0-9-]{36}$/i.test(url.pathname)) {
-    event.respondWith(downloadAttachment(request));
+  if (url.pathname.startsWith('/files/')) {
+    const direct = /^\/files\/\d+(?:%2f|\/)direct-v2(?:%2f|\/)[a-f0-9-]{36}$/i.test(url.pathname);
+    const download = direct ? downloadAttachment : file => fetch(file);
+    event.respondWith(cacheOwner(event, url).then(owner => cachedAttachment(request, owner, download)));
     return;
   }
   if (url.pathname.startsWith('/api') || url.pathname.startsWith('/files')) {
     return;
   }
 
-  // Pass-through response; no caching, so nothing goes stale.
-  event.respondWith(fetch(request));
+  publicAssets.handle(event);
 });
 
 const notificationCopy = {

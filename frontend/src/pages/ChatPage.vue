@@ -539,8 +539,10 @@ onMounted(() => {
   // Calls need the signaling socket immediately. Only room navigation needs the sidebar.
   initialSidebar = bootstrap();
   nativeRoomNavigationReady = true;
-  connectUnreadInbox();
-  void openNativeRoom();
+  if (!session.value?.offline) {
+    connectUnreadInbox();
+    void openNativeRoom();
+  }
 });
 
 onBeforeUnmount(() => {
@@ -777,7 +779,7 @@ watch(
             <h2>{{ roomLabel(activeRoom) }}</h2>
             <span>{{ activeRoomSubtitle }}</span>
           </div>
-          <div class="chat-header__actions">
+          <div v-if="!session?.offline" class="chat-header__actions">
             <div v-if="activeRoom.kind === 'dm'" class="chat-call-controls">
               <button type="button" class="chat-header__button" :title="t('call.voice')" :aria-label="t('call.voice')" :disabled="Boolean(callState.call) || activeDmBlockedByMe" @click="voiceCall.start(activeRoom)"><Phone :size="19" aria-hidden="true" /></button>
               <button type="button" class="chat-header__button" :title="t('call.video')" :aria-label="t('call.video')" :disabled="Boolean(callState.call) || activeDmBlockedByMe" @click="voiceCall.start(activeRoom, 'video')"><Video :size="19" aria-hidden="true" /></button>
@@ -868,7 +870,7 @@ watch(
           </div>
         </header>
 
-        <RoomBridgeNotice v-if="activeRoom.kind !== 'dm'" :room-id="Number(activeRoom.id)" />
+        <RoomBridgeNotice v-if="!session?.offline && activeRoom.kind !== 'dm'" :room-id="Number(activeRoom.id)" />
         <PinnedMessageBar
           v-if="pinnedMessage && activeRoom.kind !== 'dm'"
           :message="pinnedMessage"
@@ -882,7 +884,7 @@ watch(
           <button v-if="refreshFailed" type="button" @click="loadMessages()">{{ t('common.retry') }}</button>
         </div>
         <section ref="messagesEl" class="chat-messages">
-          <button v-if="messages.length" type="button" class="load-more-btn" :disabled="loading" @click="loadOlder">{{ t('chat.loadEarlier') }}</button>
+          <button v-if="messages.length && !session?.offline" type="button" class="load-more-btn" :disabled="loading" @click="loadOlder">{{ t('chat.loadEarlier') }}</button>
           <div v-if="loading && !refreshing" class="messages-hint">{{ t('chat.loadingMessages') }}</div>
           <div v-else-if="!messages.length && !loading && !refreshFailed" class="messages-hint">{{ t('chat.noMessages') }}</div>
 
@@ -918,6 +920,7 @@ watch(
         />
 
 		<MessageComposer
+		  v-if="!session?.offline"
 		  ref="messageComposer"
 		  v-model="composerText"
 		  :pending-attachments="pendingAttachments"
@@ -934,6 +937,7 @@ watch(
 		  @clear-attachment="clearAttachment"
 		  @retry-attachment="retryAttachment"
 		/>
+        <div v-else class="messages-refresh-status" role="status">{{ t('cache.offline') }}</div>
       </template>
 
       <div v-else class="chat-empty">

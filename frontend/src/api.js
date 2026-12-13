@@ -3,7 +3,9 @@ import { getEdgeChatServerOrigin, isCapacitorAndroid, resolveServerUrl } from '.
 import { t } from './i18n.js';
 import { localizedError, localizeErrorMessage } from './localized-error.js';
 import { getRuntimeFileUrl, isDemoMode, requestRuntime } from './runtime.js';
-import { apiPrefix, isGatewayMode } from './gateway.ts';
+import { apiPrefix, hasDocumentSession, isGatewayMode } from './gateway.ts';
+import { cachedSidebar, isOfflineSession } from './pwa-cache.js';
+import { HISTORY_HEADER, HISTORY_LIMIT, expandHistoryDelta, historyFingerprints } from '../../shared/history-delta.js';
 
 function buildHeaders(extra = {}) {
   const headers = { ...extra };
@@ -15,6 +17,7 @@ function buildHeaders(extra = {}) {
 }
 
 async function request(path, options = {}) {
+  if (isOfflineSession()) throw new TypeError(t('cache.offline'));
   if (isDemoMode) {
     try {
       return await requestRuntime(path, options);
@@ -27,7 +30,8 @@ async function request(path, options = {}) {
     ...options,
     // The public site probe may point at a new server while the previous
     // Android session is still retained for offline notifications.
-    headers: isCapacitorAndroid && path === '/site' ? {} : buildHeaders(options.headers),
+    headers: (isCapacitorAndroid && path === '/site') || (hasDocumentSession && path === '/auth/session')
+      ? {} : buildHeaders(options.headers),
     body:
       options.body instanceof FormData || typeof options.body === 'string'
         ? options.body
@@ -167,7 +171,7 @@ export default {
     return request(`/users/${encodeURIComponent(userId)}/profile`, options);
   },
   bootstrap() {
-    return request('/bootstrap');
+    return cachedSidebar(() => request('/bootstrap'));
   },
   getChannels() {
     return request('/channels');
@@ -209,10 +213,24 @@ export default {
       body: payload
     });
   },
-  getMessages(kind, roomId, before) {
+  async getMessages(kind, roomId, before, snapshot) {
     const query = new URLSearchParams({ kind, roomId: String(roomId) });
     if (before) {
       query.set('before', String(before));
+    } else if (snapshot?.messages.length && globalThis.crypto?.subtle) {
+      const token = getStoredToken();
+      const known = snapshot.messages.slice(-HISTORY_LIMIT);
+      if (known.length > 30) query.set('limit', String(known.length));
+      if (snapshot.pinnedMessage) known.push(snapshot.pinnedMessage);
+      const tags = await historyFingerprints(known).catch(() => null);
+      if (getStoredToken() !== token) throw new Error(t('chat.sessionInvalid'));
+      if (tags) {
+        const payload = await request(`/messages?${query}`, { headers: { [HISTORY_HEADER]: tags.join('') } });
+        if (!payload.historyDelta) return payload;
+        const history = expandHistoryDelta(payload.historyDelta, known);
+        if (history) return { room: payload.room, ...history };
+        // Invalid references must never produce a partial or mixed history.
+      }
     }
     return request(`/messages?${query.toString()}`);
   },

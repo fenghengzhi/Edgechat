@@ -3,9 +3,11 @@ import { getPinnedMessage } from '../data/pins.js';
 import { markRoomRead } from '../data/unread.js';
 import { authorizeRoom, isRoomKind } from '../room-access.js';
 import { errorResponse, parseJsonRequest, sanitizeLimit } from '../utils.js';
+import { HISTORY_HEADER, historyDelta } from '../../../shared/history-delta.js';
 
 export function registerMessageRoutes(app) {
   app.get('/api/messages', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
     const session = c.get('session');
     const kind = c.req.query('kind');
     const roomId = Number(c.req.query('roomId'));
@@ -35,6 +37,9 @@ export function registerMessageRoutes(app) {
       }).catch(() => { console.error('history_read_receipt_failed'); }));
     }
 
+    // A fresh ordered projection includes hard deletions and pin/profile changes
+    // that are not represented by message create/delete events.
+    const delta = !before && await historyDelta(c.req.header(HISTORY_HEADER), messages, pinnedMessage);
     return c.json({
       room: {
         id: Number(access.room.id),
@@ -42,8 +47,7 @@ export function registerMessageRoutes(app) {
         name: access.room.name,
         description: access.room.description
       },
-      messages,
-      pinnedMessage
+      ...(delta ? { historyDelta: delta } : { messages, pinnedMessage })
     });
   });
 

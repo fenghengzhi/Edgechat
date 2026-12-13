@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { Download, File, FileArchive, FileSpreadsheet, FileText, Presentation } from "@lucide/vue";
-import { computed } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { formatByteSize } from "../../file-size.ts";
 import { t } from "../../i18n.js";
+import { supportsCache } from "../../pwa-cache.js";
 import { describeFileAttachment } from "./file-attachment.ts";
 import type { MessageAttachmentView } from "./message-view.ts";
 
@@ -19,17 +20,51 @@ const icons = {
 
 const file = computed(() => describeFileAttachment(props.attachment));
 const size = computed(() => props.attachment.size == null ? "" : formatByteSize(props.attachment.size));
+const saving = ref(false);
+let active: AbortController | null = null;
+onBeforeUnmount(() => active?.abort());
+
+// Browser-managed downloads can skip the service worker or lose the initiating
+// window's identity. Fetch in this window, then hand a bounded Blob to the OS.
+async function saveAttachment(event: MouseEvent) {
+	const link = event.currentTarget as HTMLAnchorElement;
+	const bytes = props.attachment.size;
+	if (!supportsCache || !navigator.serviceWorker.controller || !bytes || bytes > 50 * 1024 * 1024
+		|| event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey
+		|| link.origin !== location.origin || !link.pathname.startsWith("/files/")) return;
+	event.preventDefault();
+	if (saving.value) return;
+	saving.value = true;
+	const controller = new AbortController();
+	active = controller;
+	try {
+		const response = await fetch(link.href, { signal: controller.signal, redirect: "error", referrerPolicy: "no-referrer" });
+		if (response.status !== 200) throw new Error("File unavailable");
+		const blob = await response.blob();
+		if (controller.signal.aborted) return;
+		const download = document.createElement("a");
+		download.href = URL.createObjectURL(blob.slice(0, blob.size, "application/octet-stream"));
+		download.download = props.name;
+		download.click();
+		setTimeout(() => URL.revokeObjectURL(download.href), 10000);
+	} catch {
+		if (!controller.signal.aborted) window.alert(t("attachments.saveFailed"));
+	} finally {
+		saving.value = false;
+		active = null;
+	}
+}
 </script>
 
 <template>
-	<a class="file-attachment-card" :data-file-group="file.group" :href="href" :title="name" :download="name" target="_blank" rel="noreferrer">
+	<a class="file-attachment-card" :data-file-group="file.group" :href="href" :title="name" :download="name" target="_blank" rel="noreferrer" :aria-busy="saving" @click="saveAttachment">
 		<span class="file-attachment-card__icon" aria-hidden="true">
 			<component :is="icons[file.group]" :size="23" :stroke-width="1.8" />
 		</span>
 		<span class="file-attachment-card__details">
 			<span class="file-attachment-card__name" dir="auto">{{ name }}</span>
 			<span class="file-attachment-card__meta">
-				{{ file.format || t('attachments.fallback') }}<template v-if="size"> · {{ size }}</template>
+				{{ saving ? t('common.saving') : file.format || t('attachments.fallback') }}<template v-if="size"> · {{ size }}</template>
 			</span>
 		</span>
 		<Download class="file-attachment-card__download" :size="17" aria-hidden="true" />

@@ -25,6 +25,7 @@ function startup({ token = '', native = false, origin = '', documentSession = fa
   const calls = { site: 0, session: 0, metadata: [], themes: [] };
   const context = {
     reactive, AbortController, normalizeSiteColorTheme, reconcileDevicePush, removeDevicePush,
+    supportsCache: false, startCache() {}, closeCache() {},
     isDemoMode: false, runtimeSessionToken: '', isCapacitorAndroid: native,
     hasDocumentSession: documentSession, isGatewayMode: documentSession,
     getStoredToken: () => token,

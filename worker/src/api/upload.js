@@ -129,6 +129,15 @@ export function registerUploadRoutes(app) {
       return errorResponse('当前部署没有绑定 R2，无法读取附件', 503);
     }
 
+    // The PWA checks the same live file ACL before reusing local bytes. This
+    // probe never opens an R2 object, decrypts a file or issues a signed URL.
+    if (c.req.raw.method === 'HEAD' && c.req.header('x-edgechat-file') === 'access') {
+      return new Response(null, {
+        status: 204,
+        headers: { 'cache-control': FILE_RESPONSE_CACHE_CONTROL, 'x-edgechat-file': 'granted' }
+      });
+    }
+
     if (isDirectFile(key)) {
       const metadata = await getUploadedFileMetadata(c.env.DB, key);
       if (!metadata) return new Response('Not Found', { status: 404 });
@@ -155,6 +164,8 @@ export function registerUploadRoutes(app) {
     const headers = new Headers();
     object.writeHttpMetadata(headers);
     headers.set('cache-control', FILE_RESPONSE_CACHE_CONTROL);
+    // The private site gateway strips Content-Length on its way to the browser.
+    headers.set('x-edgechat-size', String(decrypted.bytes.byteLength));
     if (object.uploaded) {
       headers.set('last-modified', object.uploaded.toUTCString());
     }

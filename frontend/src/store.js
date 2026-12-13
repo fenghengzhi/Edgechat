@@ -13,6 +13,7 @@ import { reconcileDevicePush, removeDevicePush } from './web-push.js';
 import { normalizeSiteColorTheme } from '../../shared/site-theme.ts';
 import { applySiteColorTheme } from './site-theme.ts';
 import { hasDocumentSession, isGatewayMode } from './gateway.ts';
+import { startCache, closeCache, offlineSession, supportsCache, deferLogout, logoutPending, finishLogout } from './pwa-cache.js';
 import {
   addAuthInvalidListener,
   clearStoredToken,
@@ -50,12 +51,13 @@ const state = reactive({
   }
 });
 
-function clearAuthState() {
+function clearAuthState(clearCache = true) {
   loginProbeController?.abort();
   if (isCapacitorAndroid) clearNativeInbox();
   clearStoredToken();
   state.token = '';
   state.session = null;
+  if (clearCache) return closeCache();
 }
 
 async function loadSite() {
@@ -90,7 +92,8 @@ async function initializeSession() {
 
   if (hasDocumentSession && !isDemoMode && !isCapacitorAndroid) {
     // 网关登录可能切换了账号，不能让之前 localStorage 中的旧 token 覆盖刚验证的 Cookie。
-    clearAuthState();
+    if (isGatewayMode) clearAuthState(false);
+    else state.token = '';
   }
   // 名称、图标和配色独立加载，默认外观即可展示基础界面。
   setSite(state.site);
@@ -98,18 +101,31 @@ async function initializeSession() {
 
   if (!state.token && !hasDocumentSession) {
     if (isCapacitorAndroid) clearNativeInbox();
+    if (supportsCache) void closeCache();
     state.ready = true;
     return;
   }
 
   try {
     const payload = await api.session();
+    if (supportsCache && await logoutPending(payload.session.token)) {
+      await api.logout().then(finishLogout).catch(() => {});
+      await clearAuthState();
+      return;
+    }
     state.session = payload.session;
     state.token = payload.session.token;
     setStoredToken(state.token);
+    await startCache(state.session, state.token);
     void reconcileDevicePush(api, payload.session.userId).catch(() => {});
     collectLoginNetwork(payload.session);
   } catch (error) {
+    if (supportsCache && state.token && !error?.status &&
+      (!navigator.onLine || document.querySelector('meta[name="edgechat-offline"]'))) {
+      state.session = await offlineSession(state.token);
+      window.addEventListener('online', () => window.location.reload(), { once: true });
+      return;
+    }
     // A temporary outage must not unlink the Android distributor. Keep routes
     // closed until the next successful login or session restore.
     if (!isCapacitorAndroid || error?.status === 401 || error?.status === 403) clearAuthState();
@@ -125,6 +141,7 @@ async function login(credentials) {
   state.session = payload.session;
   state.ready = true;
   setStoredToken(payload.token);
+  await startCache(payload.session, payload.token);
   void reconcileDevicePush(api, payload.session.userId).catch(() => {});
   collectLoginNetwork(payload.session);
 }
@@ -150,14 +167,18 @@ async function configureNativeServer(configuredOrigin) {
 }
 
 async function logout() {
+  const token = state.token;
   try {
     if (state.token) {
       // The server revokes this session's endpoints; also release the browser's
       // subscription and dismiss any old notifications on this device.
       await Promise.all([api.logout(), removeDevicePush(null).catch(() => {})]);
     }
+  } catch (error) {
+    if (!supportsCache || error.status) throw error;
+    await deferLogout(token);
   } finally {
-    clearAuthState();
+    await clearAuthState();
     if (!isDemoMode && !isCapacitorAndroid) window.location.replace('/');
   }
 }

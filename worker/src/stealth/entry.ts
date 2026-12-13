@@ -10,28 +10,37 @@ function privateResponse(response: Response) {
   if (response.status === 101) return response;
   const headers = new Headers(response.headers);
   for (const [key, value] of Object.entries(privateHeaders)) headers.set(key, value);
+  headers.delete('X-EdgeChat-Public-Assets');
   for (const key of ['Server', 'X-Powered-By', 'ETag', 'Last-Modified', 'Link', 'Content-Length']) headers.delete(key);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 async function assets(request: Request, env, settings, authenticated?: boolean) {
   if (!env.ASSETS) return notFound();
-  const response = await env.ASSETS.fetch(request);
-  if (!response.headers.get('content-type')?.includes('text/html')) {
-    return privateResponse(response);
+  const response = privateResponse(await env.ASSETS.fetch(request));
+  const htmlPage = response.headers.get('content-type')?.includes('text/html');
+  if (!settings?.enabled && response.status === 200) {
+    // Only a public deployment may prime the local app shell. HTML can contain
+    // per-session metadata, so it always keeps private, no-store.
+    response.headers.set('X-EdgeChat-Public-Assets', '1');
+    const url = new URL(request.url);
+    if (!htmlPage && !url.search && /^\/assets\/[\w.-]+-[\w-]{8}\.(?:js|css|woff2?|svg|png|webp)$/.test(url.pathname)) {
+      response.headers.set('Cache-Control', 'private, max-age=31536000, immutable');
+    }
   }
+  if (!htmlPage) return response;
   // 关闭模式的脚本/图片仍为公开资源，无需逐个查询用户；只有 HTML 的 Cookie 恢复需要验证。
   if (authenticated === undefined) {
     const token = extractSessionToken(request);
     authenticated = token ? (await validateSession(env, token)).ok : false;
   }
-  if (!authenticated) return privateResponse(response);
+  if (!authenticated) return response;
   const html = await response.text();
   const metadata = `<meta name="app-session" content="1"><meta name="app-path" content="${settings?.enabled ? settings.apiPrefix : '/api'}">`;
   // 只有验证通过的 HTML 才收到运行时路径；永远不把 session token 写进 HTML。
-  return privateResponse(new Response(html.replace('</head>', `${metadata}</head>`), {
+  return new Response(html.replace('</head>', `${metadata}</head>`), {
     status: response.status, headers: response.headers,
-  }));
+  });
 }
 
 async function integration(request: Request, env, ctx, dispatch) {
