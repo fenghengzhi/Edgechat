@@ -299,7 +299,9 @@ export function registerV1Routes(app) {
       return v1ErrorResponse('client_upload_id_invalid', 'clientUploadId 必须是 UUID');
     }
     try {
-      const result = await saveUploadedFile(c.env, c.get('session'), file, { clientUploadId, maxFileSize });
+      const result = await saveUploadedFile(c.env, c.get('session'), file, {
+        clientUploadId, maxFileSize, poster: formData.get('poster'), durationMs: formData.get('durationMs')
+      });
       return c.json(result, result.created ? 201 : 200);
     } catch (error) {
       const message = String(error?.message || '上传失败');

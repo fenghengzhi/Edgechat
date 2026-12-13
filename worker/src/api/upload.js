@@ -5,12 +5,14 @@ import {
   recordUploadedFile
 } from '../data/uploaded-files.js';
 import { decryptAttachment, encryptAttachment } from '../encryption.js';
+import { plaintextRange } from '../../../frontend/public/attachment-crypto.js';
 import { normalizeContentType, safeFilenameExtension, sanitizeFilename } from '../attachment-metadata.js';
 import { validateSession } from '../session.js';
 import { errorResponse, requestBodyTooLarge } from '../utils.js';
 import { getFileStorage, hasFileStorage } from '../storage/index.ts';
 import { MIB, proxyCeiling, uploadLimits } from '../storage/direct-config.ts';
 import { putChunkedFile } from '../storage/chunked-upload.ts';
+import { prepareVideoPoster, readVideoPoster, storeVideoPoster } from '../storage/video-poster.js';
 import { isDirectFile, serveDirectFile } from '../storage/direct-read.ts';
 import { ApiError } from '../errors.js';
 
@@ -102,7 +104,9 @@ export function registerUploadRoutes(app) {
     }
 
     try {
-      const result = await saveUploadedFile(c.env, session, file, { maxFileSize });
+      const result = await saveUploadedFile(c.env, session, file, {
+        maxFileSize, poster: formData.get('poster'), durationMs: formData.get('durationMs')
+      });
       return c.json({ file: result.file });
     } catch (error) {
       const message = String(error?.message || '');
@@ -111,6 +115,20 @@ export function registerUploadRoutes(app) {
       }
       throw error;
     }
+  });
+
+  app.get('/api/video-poster', async c => {
+    c.header('Cache-Control', FILE_RESPONSE_CACHE_CONTROL);
+    const key = c.req.query('key');
+    if (!key || !await canAccessFile(c.env.DB, key, c.get('session').userId, [new URL(c.req.url).origin])) {
+      return c.json({ error: '无权查看视频封面' }, 403);
+    }
+    // An immutable attachment can have a cached poster extracted on first
+    // playback, even if its original uploader didn't supply a preview.
+    if (c.req.query('cached') === '1') return c.json({ unchanged: true });
+    const storage = getFileStorage(c.env);
+    if (!storage) return c.json({ error: '当前部署无法读取视频封面' }, 503);
+    return c.json(await readVideoPoster(c.env, storage, key));
   });
 
   app.get('/files/:key{.+}', async (c) => {
@@ -189,11 +207,31 @@ export function registerUploadRoutes(app) {
       fileMetadata?.filename || object.customMetadata?.filename || key.split('/').pop() || 'file';
     headers.set('content-disposition', contentDispositionValue(dispositionKind, filename));
 
+    // Legacy AES-GCM objects must be authenticated in full, but clients
+    // resuming a partial video cache need only the requested plaintext.
+    if (contentType.startsWith('video/')) {
+      headers.set('accept-ranges', 'bytes');
+      const size = decrypted.bytes.byteLength;
+      const requested = c.req.raw.method === 'GET' && !c.req.header('if-range') && c.req.header('range');
+      if (requested) {
+        const range = plaintextRange(requested, size);
+        if (!range) {
+          headers.set('content-range', `bytes */${size}`);
+          return new Response(null, { status: 416, headers });
+        }
+        headers.set('content-range', `bytes ${range.start}-${range.end}/${size}`);
+        headers.set('content-length', String(range.end - range.start + 1));
+        return new Response(decrypted.bytes.subarray(range.start, range.end + 1), { status: 206, headers });
+      }
+    }
+
     return new Response(decrypted.bytes, { headers });
   });
 }
 
-export async function saveUploadedFile(env, session, file, { clientUploadId = null, maxFileSize = proxyCeiling(env) } = {}) {
+export async function saveUploadedFile(env, session, file, {
+  clientUploadId = null, maxFileSize = proxyCeiling(env), poster = null, durationMs = null
+} = {}) {
   const contentType = validateUpload(env, file, maxFileSize);
   const storage = getFileStorage(env);
   if (clientUploadId) {
@@ -201,6 +239,7 @@ export async function saveUploadedFile(env, session, file, { clientUploadId = nu
     if (existing) return { file: existing, created: false };
   }
 
+  const preview = await prepareVideoPoster(poster, durationMs, contentType);
   const filename = sanitizeFilename(file.name);
   let key;
   if (file.size > 20 * MIB && storage === env.FILES) {
@@ -237,6 +276,17 @@ export async function saveUploadedFile(env, session, file, { clientUploadId = nu
       if (existing) return { file: existing, created: false };
     }
     throw error;
+  }
+
+  // Register the parent first, so even a dropped upload response leaves
+  // the poster covered by the existing orphan cleanup and retry queue.
+  if (preview) {
+    try {
+      await storeVideoPoster(env, storage, key, preview);
+    } catch {
+      // A missing poster is recoverable on playback. Avoid retransmitting a video.
+      console.warn('Video poster unavailable after upload');
+    }
   }
 
   return {

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue';
-import { changeLimit, clearLocalCache, usage } from '../../pwa-cache.js';
+import { supportsCache, changeLimit, clearLocalCache, usage } from '../../pwa-cache.js';
 import { useI18n } from '../../i18n.js';
 
 const { t } = useI18n();
@@ -39,7 +39,7 @@ function resize(event) {
 }
 
 function clear() {
-  if (window.confirm(t('cache.confirm'))) void update(clearLocalCache, 'cache.cleared');
+  if (window.confirm(t(supportsCache ? 'cache.confirm' : 'cache.confirmVideo'))) void update(clearLocalCache, 'cache.cleared');
 }
 </script>
 
@@ -48,11 +48,11 @@ function clear() {
     <h2>{{ t('cache.title') }}</h2>
     <template v-if="stats">
       <div class="row">
-        <span>{{ t('cache.private') }}</span>
+        <span>{{ t(supportsCache ? 'cache.private' : 'cache.video') }}</span>
         <strong>{{ format(stats.bytes) }} / {{ format(stats.limit) }}</strong>
       </div>
       <div class="meter" aria-hidden="true"><div :style="{ width: fill + '%' }"></div></div>
-      <div class="row">
+      <div v-if="supportsCache" class="row">
         <span>{{ t('cache.assets') }}</span>
         <strong>{{ format(stats.assets) }}</strong>
       </div>

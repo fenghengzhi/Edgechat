@@ -22,7 +22,8 @@ function networkRequest(request, method, range) {
   if (range) headers.set('range', range);
   if (method === 'HEAD') headers.set('x-edgechat-file', 'access');
   return new Request(request.url, {
-    method, headers, signal: request.signal, mode: 'same-origin', credentials: 'same-origin',
+    method, headers, signal: request.signal, mode: request.mode === 'cors' ? 'cors' : 'same-origin',
+    credentials: request.credentials === 'omit' ? 'omit' : 'same-origin',
     referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store',
   });
 }
@@ -109,18 +110,33 @@ export async function cachedAttachment(request, owner, download, store = deviceC
   const part = index => `${key}:${index}`;
   const meta = await read(key);
   const requested = request.headers.get('range');
-  const save = (index, bytes) => write(part(index), bytes);
+  const saved = new Set();
+  const save = (index, bytes) => saved.has(index) || write(part(index), bytes);
+  let registered = false;
+  // An 8 MiB R2 chunk is larger than most player probes. Cache even the
+  // parts outside the requested range so a later seek doesn't download it again.
+  async function saveChunk(start, bytes, info) {
+    if (!info.type || !info.disposition || (meta && info.size !== meta.size)) return;
+    const tasks = [];
+    for (let p = 0; p < bytes.length; p += BLOCK) {
+      const index = (start + p) / BLOCK;
+      tasks.push(write(part(index), bytes.slice(p, p + BLOCK).buffer).then(ok => {
+        if (ok) saved.add(index);
+      }));
+    }
+    await Promise.all(tasks);
+    if (!registered && saved.size) registered = await write(key, info);
+  }
 
   // An explicit retry asks for a complete fresh response, even if an earlier
   // aborted media request left a few cached blocks. Keep ordinary seeks local.
   const refresh = request.cache === 'reload' && !requested && !request.destination;
   if (!meta || refresh) {
-    const response = await download(request);
+    const response = await download(request, saveChunk);
     if (meta && denied(response.status)) await purge();
     const info = fileInfo(response);
     if (!info) return response;
     const { start, end, size, type, disposition } = info;
-    let registered = false;
     const record = async (index, bytes) => {
       if (await save(index, bytes) && !registered) {
         registered = await write(key, { size, type, disposition });
@@ -154,6 +170,7 @@ export async function cachedAttachment(request, owner, download, store = deviceC
   async function* replay() {
     let offset = range.start;
     while (offset <= range.end) {
+      if (request.signal.aborted) throw request.signal.reason;
       const index = Math.floor(offset / BLOCK);
       const start = index * BLOCK;
       const end = lastByte(meta.size, index);
@@ -168,7 +185,7 @@ export async function cachedAttachment(request, owner, download, store = deviceC
       // servers may ignore Range and return a full 200 starting at byte zero.
       const until = Math.min(lastByte(meta.size, Math.floor(range.end / BLOCK)),
         (Math.floor(start / CHUNK_BYTES) + 1) * CHUNK_BYTES - 1);
-      const response = await download(networkRequest(request, 'GET', `bytes=${start}-${until}`));
+      const response = await download(networkRequest(request, 'GET', `bytes=${start}-${until}`), saveChunk);
       if (denied(response.status)) await purge();
       const info = fileInfo(response);
       if (!info || info.size !== meta.size || info.start > offset || info.end < offset) {

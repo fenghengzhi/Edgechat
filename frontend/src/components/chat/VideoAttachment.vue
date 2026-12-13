@@ -1,20 +1,46 @@
 <script setup>
+import { Play } from '@lucide/vue';
 import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { getStoredToken } from '../../auth-storage.js';
+import { getEdgeChatServerOrigin, isCapacitorAndroid } from '../../capacitor-platform.ts';
+import { formatByteSize } from '../../file-size.ts';
 import { t } from '../../i18n.js';
-import { MAX_VIDEO_BLOB_BYTES, readVideoBlob } from './video-source.js';
+import { mediaOwner } from '../../pwa-cache.js';
+import { isDemoMode } from '../../runtime.js';
+import { formatVoiceDuration } from '../../voice-message.js';
+import { loadPoster, rememberFrame } from './video-cache.js';
+import { MAX_VIDEO_BLOB_BYTES, readVideoBlob, selectChatVideo, trackVideoRead } from './video-source.js';
 
 // The parent keys this component by attachment URL, including the session.
-const props = defineProps({ src: String, name: String, size: Number });
+const props = defineProps({ src: String, fileKey: String, name: String, size: Number });
 const frame = ref(null);
 const player = ref(null);
-const source = ref('');
-const state = ref('waiting');
+const state = ref('cover');
+const cover = ref(null);
+const preview = new AbortController();
 let observer;
-let nearby = false;
 let controller;
 let objectUrl;
 let position = 0;
 let disposed = false;
+
+async function previewOnly() {
+  observer?.disconnect();
+  if (isDemoMode) return;
+  const result = await loadPoster(props.fileKey, preview.signal).catch(() => null);
+  if (!disposed && result && !cover.value) cover.value = result;
+}
+
+onMounted(() => {
+  if (typeof IntersectionObserver === 'undefined') {
+    void previewOnly();
+    return;
+  }
+  observer = new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) void previewOnly();
+  }, { rootMargin: '120px 0px' });
+  observer.observe(frame.value);
+});
 
 function release() {
   controller?.abort();
@@ -23,61 +49,70 @@ function release() {
   objectUrl = null;
 }
 
-function begin() {
-  if (disposed) return;
-  if (state.value === 'waiting') {
-    state.value = 'stream';
-    source.value = props.src;
-  } else if (state.value === 'pending') {
-    void recover();
-  }
-}
-
-onMounted(() => {
-  // Opening an old conversation should not start every video at once.
-  if (typeof IntersectionObserver === 'undefined') {
-    nearby = true;
-    begin();
-    return;
-  }
-  observer = new IntersectionObserver(([entry]) => {
-    nearby = entry.isIntersecting;
-    if (nearby) begin();
-  }, { rootMargin: '120px 0px' });
-  observer.observe(frame.value);
-});
-
 onBeforeUnmount(() => {
   disposed = true;
   observer?.disconnect();
+  preview.abort();
   release();
 });
 
-async function recover(refresh = false) {
+// Keep the player completely sourceless until the click. preload alone is
+// only a hint, and some WebViews fetch the entire file to draw a first frame.
+function play(src, mode) {
+  const video = player.value;
+  state.value = mode;
+  video.src = src;
+  // A WebView that requires another gesture still exposes its native controls.
+  void video.play().catch(() => {});
+}
+
+function start() {
+  selectChatVideo(player.value);
+  const needsReader = isCapacitorAndroid || !navigator.serviceWorker?.controller;
+  if (needsReader && !isDemoMode && getStoredToken() && !(props.size > MAX_VIDEO_BLOB_BYTES)) {
+    void loadLocal();
+  } else {
+    play(props.src, 'stream');
+  }
+}
+
+async function loadLocal(refresh = false) {
   if (disposed || state.value === 'loading') return;
   release();
   state.value = 'loading';
   const current = new AbortController();
   controller = current;
+  const untrack = trackVideoRead(player.value, cancel);
+  current.signal.addEventListener('abort', untrack, { once: true });
   try {
-    const blob = await readVideoBlob(props.src, props.size, current.signal, refresh);
+    const session = isCapacitorAndroid || !navigator.serviceWorker?.controller ? {
+      native: isCapacitorAndroid, origin: getEdgeChatServerOrigin(), token: getStoredToken(), owner: mediaOwner(),
+    } : null;
+    const blob = await readVideoBlob(props.src, props.size, current.signal, refresh, session);
     if (current.signal.aborted) return;
     objectUrl = URL.createObjectURL(blob);
-    state.value = 'local';
-    source.value = objectUrl;
+    play(objectUrl, 'local');
   } catch {
     if (!current.signal.aborted) state.value = 'error';
+  } finally {
+    current.signal.removeEventListener('abort', untrack);
+    if (controller === current) untrack();
   }
+}
+
+function cancel() {
+  release();
+  state.value = 'cover';
+  player.value.removeAttribute('src');
+  player.value.load();
 }
 
 function onError(event) {
   if (disposed || event.target !== player.value) return;
-  if (state.value === 'stream') {
+  if (state.value === 'stream' && !(props.size > MAX_VIDEO_BLOB_BYTES)) {
     position = event.target.currentTime || 0;
-    state.value = 'pending';
-    if (nearby || position) void recover();
-  } else if (state.value === 'local') {
-    // A decoder failure on the complete file must not create a download loop.
+    void loadLocal();
+  } else if (state.value === 'local' || state.value === 'stream') {
     state.value = 'error';
     release();
   }
@@ -89,12 +124,17 @@ function restorePosition(event) {
   }
 }
 
+async function firstFrame(event) {
+  if (cover.value || disposed || isDemoMode) return;
+  const saved = await rememberFrame(props.fileKey, event.target).catch(() => null);
+  if (!disposed && saved && !cover.value) cover.value = saved;
+}
+
 function retry() {
-  if (props.size > MAX_VIDEO_BLOB_BYTES) {
-    state.value = 'stream';
-    player.value.load();
-  } else {
-    void recover(true);
+  if (props.size > MAX_VIDEO_BLOB_BYTES) start();
+  else {
+    selectChatVideo(player.value);
+    void loadLocal(true);
   }
 }
 </script>
@@ -104,25 +144,66 @@ function retry() {
     <!-- biome-ignore lint/a11y/useMediaCaption: User attachments do not supply caption tracks. -->
     <video
       ref="player"
-      :key="source"
       class="message-attachment__video"
-      :src="source || undefined"
-      controls
+      :controls="state === 'stream' || state === 'local'"
+      :poster="cover?.poster"
       playsinline
-      preload="metadata"
+      preload="none"
       :aria-label="name"
       @error="onError"
       @loadedmetadata="restorePosition"
+      @loadeddata="firstFrame"
     ></video>
-    <div v-if="state === 'loading' || state === 'error'" class="video-notice" role="status">
-      <span>{{ t(state === 'loading' ? 'attachments.loadingVideo' : 'attachments.videoFailed') }}</span>
+    <button v-if="state === 'cover'" type="button" class="video-cover"
+      :aria-label="t('attachments.playVideo', { name })" @click="start">
+      <span class="play-icon"><Play :size="22" fill="currentColor" aria-hidden="true" /></span>
+      <span v-if="cover || size" class="video-duration">{{ cover ? formatVoiceDuration(cover.durationMs) : formatByteSize(size) }}</span>
+    </button>
+    <div v-else-if="state === 'loading' || state === 'error'" class="video-notice" role="status">
+      <span>{{ t(state === 'loading' ? 'attachments.fetchVideo' : 'attachments.videoFailed') }}</span>
       <button v-if="state === 'error'" type="button" @click="retry">{{ t('common.retry') }}</button>
+      <button v-else type="button" @click="cancel">{{ t('attachments.cancelVideo') }}</button>
     </div>
   </div>
 </template>
 
 <style scoped>
 .video-frame { position: relative; width: fit-content; max-width: 100%; }
+.message-attachment__video { background: linear-gradient(135deg, #263f43, #14232e); }
+.video-cover {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  color: white;
+  background: linear-gradient(transparent 68%, rgb(0 0 0 / 30%));
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.video-cover:focus-visible { outline: 3px solid var(--site-brand); outline-offset: 2px; }
+.play-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding-left: 3px;
+  border: 1px solid rgb(255 255 255 / 65%);
+  border-radius: 50%;
+  background: rgb(0 0 0 / 52%);
+}
+.video-cover:hover .play-icon { background: rgb(0 0 0 / 72%); }
+.video-duration {
+  position: absolute;
+  right: 9px;
+  bottom: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgb(0 0 0 / 65%);
+  font: 500 12px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
 .video-notice {
   position: absolute;
   inset: 0;

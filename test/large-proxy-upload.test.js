@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import initSqlJs from 'sql.js';
+import { cachedAttachment } from '../frontend/public/attachment-cache.js';
 import { CHUNK_BYTES, chunkCount, cipherSize, decode64, encode64, partBytes } from '../frontend/public/attachment-crypto.js';
 import { downloadAttachment } from '../frontend/public/attachment-download.js';
 import { saveUploadedFile } from '../worker/src/api/upload.js';
@@ -176,6 +177,37 @@ test('large proxy videos can be decrypted by the browser without direct R2 crede
       assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.from(expected));
       assert.deepEqual(ranges.splice(0), parts.map(partRange));
     }
+  });
+
+  await t.test('persist whole verified chunks across tiny seeks and cancellation', async t => {
+    const entries = new Map();
+    const store = {
+      async getEntry(_owner, key) { return entries.get(key); },
+      async putEntry(_owner, key, data) { entries.set(key, data); return true; },
+      async deleteEntry(_owner, key) { entries.delete(key); },
+    };
+    const ranges = [];
+    t.mock.method(globalThis, 'fetch', async (input, init) => {
+      const request = new Request(input, init);
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 204, headers: { 'x-edgechat-file': 'granted' } });
+      }
+      if (request.headers.get('x-edgechat-file') === 'ciphertext-v2') ranges.push(request.headers.get('range'));
+      return serve(request);
+    });
+    const read = range => cachedAttachment(new Request(url, { headers: { range } }), {}, downloadAttachment, store);
+    const byte = async offset => new Uint8Array(await (await read(`bytes=${offset}-${offset}`)).arrayBuffer());
+    assert.deepEqual(new Uint8Array(await (await read('bytes=-1')).arrayBuffer()), Uint8Array.of(101 + last));
+    assert.deepEqual(await byte(last * CHUNK_BYTES), Uint8Array.of(1 + last));
+    assert.deepEqual(ranges, [partRange(last)]);
+    const reader = (await read('bytes=0-')).body.getReader();
+    assert.equal((await reader.read()).value[0], 1);
+    await reader.cancel();
+    assert.deepEqual(await byte(CHUNK_BYTES - 1), Uint8Array.of(101));
+    assert.deepEqual(ranges, [partRange(last), partRange(0)]);
+    assert.equal([...entries.values()].filter(v => v instanceof ArrayBuffer).length, 10);
+    assert.deepEqual(await byte(CHUNK_BYTES), Uint8Array.of(2));
+    assert.deepEqual(ranges, [partRange(last), partRange(0), partRange(1)]);
   });
 
   await t.test('only the interrupted part is retried and revoked access stops the download', async t => {

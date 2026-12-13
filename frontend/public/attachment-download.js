@@ -10,7 +10,8 @@ async function authorized(request, headers) {
   const authorization = request.headers.get('authorization');
   if (authorization) headers.set('authorization', authorization);
   const options = {
-    headers, credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'no-referrer',
+    headers, credentials: request.credentials === 'omit' ? 'omit' : 'same-origin',
+    mode: request.mode === 'cors' ? 'cors' : 'same-origin', referrerPolicy: 'no-referrer',
     redirect: 'error', cache: 'no-store', signal: request.signal,
   };
   return fetch(request.url, options);
@@ -49,7 +50,7 @@ async function part(request, start, end, total) {
 
 // Each request spans a single authenticated AES-GCM chunk, including when
 // the browser sends bytes=0-. A dropped connection repeats only that chunk.
-async function viaProxy(request, info) {
+async function viaProxy(request, info, onChunk) {
   const total = cipherSize(info.size);
   try {
     return await decryptedResponse(info, request.headers.get('range'), async (start, length) => {
@@ -70,14 +71,14 @@ async function viaProxy(request, info) {
           if (start === limit) controller.close();
         },
       }, { highWaterMark: 0 });
-    });
+    }, onChunk);
   } catch (error) {
     if (error instanceof Response) return error;
     throw error;
   }
 }
 
-export async function downloadAttachment(request) {
+export async function downloadAttachment(request, onChunk) {
   const headers = new Headers({ 'x-edgechat-file': 'descriptor', 'x-edgechat-proxy': 'v2' });
   const range = request.headers.get('range');
   if (range) headers.set('range', range);
@@ -89,11 +90,11 @@ export async function downloadAttachment(request) {
   const path = new URL(request.url).pathname;
   if (!directPath.test(path) || decodeURIComponent(path.slice('/files/'.length)) !== info.key
     || !Number.isSafeInteger(info.size) || info.size < 0) throw new Error('Invalid file descriptor');
-  if (kind === 'proxy-v2') return viaProxy(request, info);
+  if (kind === 'proxy-v2') return viaProxy(request, info, onChunk);
   return decryptedResponse(info, range, async (offset, length) => {
     const res = await fetch(info.url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` },
       credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal: request.signal });
     if (res.status !== 206 || !res.body) throw new Error('附件分块读取失败');
     return res.body;
-  });
+  }, onChunk);
 }

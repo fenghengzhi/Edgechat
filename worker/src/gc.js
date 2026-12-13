@@ -1,6 +1,7 @@
 import { hardDeleteChannels } from "./data/channel-deletion.ts";
 import { classifyStoredSiteIcon } from "./site-icon.js";
 import { getFileStorage } from "./storage/index.ts";
+import { POSTER_SUFFIX } from "./storage/video-poster.js";
 
 const DEFAULT_MESSAGE_RETENTION_DAYS = 30;
 const DEFAULT_SOFT_DELETE_RETENTION_DAYS = 60;
@@ -271,8 +272,13 @@ async function removePendingR2DeleteKeys(db, keys, budget) {
 }
 
 async function completeR2Delete(db, key, budget) {
-	if (!budget.spend({ d1ApiCalls: 1, d1Statements: 2 })) return false;
+	if (!budget.spend({ d1ApiCalls: 1, d1Statements: 3 })) return false;
 	await db.batch([
+		// Queue the linked poster atomically before removing the only record
+		// of its parent type. It gets the normal per-object R2 retry budget.
+		db.prepare(`INSERT OR IGNORE INTO pending_r2_delete (object_key)
+			SELECT object_key || ? FROM uploaded_files WHERE object_key = ? AND content_type LIKE 'video/%'`)
+			.bind(POSTER_SUFFIX, key),
 		db.prepare("DELETE FROM uploaded_files WHERE object_key = ?").bind(key),
 		db.prepare("DELETE FROM pending_r2_delete WHERE object_key = ?").bind(key),
 	]);
@@ -322,7 +328,7 @@ async function processR2Rows(env, config, summary, rows, siteIconKey, budget) {
 		const key = String(row.object_key || "");
 		if (!key || referenced.has(key)) continue;
 		// R2 成功后若 D1 完成批次失败，还要保留一次写回退避状态的余量。
-		const worstCaseCost = { d1ApiCalls: 2, d1Statements: 3, r2Operations: 1 };
+		const worstCaseCost = { d1ApiCalls: 2, d1Statements: 4, r2Operations: 1 };
 		if (!budget.canSpend(worstCaseCost)) {
 			budget.markExhausted();
 			break;
@@ -365,7 +371,7 @@ async function runRetryQueueStep(env, config, summary, siteIconKey, budget) {
 		config.batchSize,
 		budget.remainingR2Operations(),
 		Math.floor((budget.remainingInternalOperations() - 3) / 3),
-		Math.floor((budget.remainingD1Statements() - 3) / 3),
+		Math.floor((budget.remainingD1Statements() - 3) / 4),
 	);
 	if (capacity <= 0) {
 		budget.markExhausted();
@@ -537,7 +543,7 @@ async function runHardDeleteUsersStep(env, config, summary, budget) {
 		budget.markExhausted();
 		return { progress: false, more: true };
 	}
-	const userBatchSize = Math.min(config.batchSize, Math.floor(MAX_IN_PARAMETERS / 3));
+	const userBatchSize = Math.min(config.batchSize, Math.floor((MAX_IN_PARAMETERS - 1) / 4));
 	budget.spend({ d1ApiCalls: 1, d1Statements: 1 });
 	const cutoff = `-${config.softDeleteRetentionDays} day`;
 	const { results } = await env.DB.prepare(
@@ -561,9 +567,12 @@ async function runHardDeleteUsersStep(env, config, summary, budget) {
 		 WHERE id IN (${idsSql}) AND avatar_key IS NOT NULL AND avatar_key != ''
 		 UNION
 		 SELECT object_key FROM uploaded_files
-		 WHERE owner_user_id IN (${idsSql})`,
+		 WHERE owner_user_id IN (${idsSql})
+		 UNION
+		 SELECT object_key || ? FROM uploaded_files
+		 WHERE owner_user_id IN (${idsSql}) AND content_type LIKE 'video/%'`,
 	)
-		.bind(...userIds, ...userIds, ...userIds)
+		.bind(...userIds, ...userIds, ...userIds, POSTER_SUFFIX, ...userIds)
 		.run();
 	summary.r2DeleteQueued += resultChanges(queued);
 

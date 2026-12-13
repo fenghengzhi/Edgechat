@@ -23,7 +23,7 @@ export function plaintextRange(value, size) {
 }
 
 // 浏览器和旧客户端的服务端兼容路径共享此读取器；每次最多保留一个密文块及其明文。
-export async function decryptedResponse(info, rangeHeader, openCiphertext) {
+export async function decryptedResponse(info, rangeHeader, openCiphertext, onChunk) {
   const { key, size, secret } = info;
   const range = plaintextRange(rangeHeader, size);
   const headers = new Headers(info.headers);
@@ -58,6 +58,11 @@ export async function decryptedResponse(info, rangeHeader, openCiphertext) {
         }
         const plain = new Uint8Array(await crypto.subtle.decrypt(chunkAlgorithm(key, size, index), aes, block));
         const base = index * CHUNK_BYTES;
+        // A player may only ask for a few tail bytes. Preserve the entire
+        // authenticated chunk before trimming the response to that range.
+        if (onChunk && plain.length) await onChunk(base, plain, {
+          size, type: headers.get('content-type'), disposition: headers.get('content-disposition'),
+        });
         if (plain.length) controller.enqueue(plain.subarray(Math.max(0, range.start - base), range.end - base + 1));
         if (index++ === last) {
           controller.close();
@@ -69,7 +74,7 @@ export async function decryptedResponse(info, rangeHeader, openCiphertext) {
       }
     },
     cancel(reason) { return reader.cancel(reason); },
-  });
+  }, onChunk ? { highWaterMark: 0 } : undefined);
   headers.set('content-length', String(range.end - range.start + 1));
   if (range.partial) headers.set('content-range', 'bytes ' + range.start + '-' + range.end + '/' + size);
   return new Response(stream, { status: range.partial ? 206 : 200, headers });

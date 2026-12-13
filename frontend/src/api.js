@@ -5,6 +5,7 @@ import { localizedError, localizeErrorMessage } from './localized-error.js';
 import { getRuntimeFileUrl, isDemoMode, requestRuntime } from './runtime.js';
 import { apiPrefix, hasDocumentSession, isGatewayMode } from './gateway.ts';
 import { cachedSidebar, isOfflineSession } from './pwa-cache.js';
+import { createVideoPoster } from './video-poster.js';
 import { HISTORY_HEADER, HISTORY_LIMIT, expandHistoryDelta, historyFingerprints } from '../../shared/history-delta.js';
 
 function buildHeaders(extra = {}) {
@@ -274,6 +275,11 @@ export default {
   unblockUser(userId) {
     return request(`/users/${Number(userId)}/block`, { method: 'DELETE' });
   },
+  videoPoster(key, cached, signal) {
+    const query = new URLSearchParams({ key });
+    if (cached) query.set('cached', '1');
+    return request(`/video-poster?${query}`, { signal, cache: 'no-store' });
+  },
   async uploadFile(file) {
     if (!isDemoMode && !isCapacitorAndroid && globalThis.crypto?.subtle) {
       const options = await request('/uploads/options');
@@ -285,6 +291,11 @@ export default {
     }
     const form = new FormData();
     form.append('file', file);
+    const preview = !isDemoMode && await createVideoPoster(file);
+    if (preview) {
+      form.append('poster', preview.poster, 'poster.jpg');
+      form.append('durationMs', String(preview.durationMs));
+    }
     return request('/upload', {
       method: 'POST',
       body: form

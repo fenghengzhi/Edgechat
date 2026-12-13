@@ -117,6 +117,7 @@ watch(
       <VideoAttachment
         v-if="isVideo"
         :key="attachmentUrl"
+        :file-key="attachment.key"
         :src="attachmentUrl"
         :size="attachment.size"
         :name="displayName"

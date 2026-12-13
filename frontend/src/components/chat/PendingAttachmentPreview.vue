@@ -40,9 +40,9 @@ const isVoice = computed(() => attachment.value?.kind === 'voice');
 	      {{ formatVoiceDuration(attachment.durationMs) }}
 	    </span>
     <video
-      v-else-if="isVideo && !mediaFailed"
+      v-else-if="isVideo && entry.previewUrl?.startsWith('blob:') && !mediaFailed"
       class="pending-attachment__video"
-      :src="attachmentUrl"
+      :src="entry.previewUrl"
       preload="metadata"
       muted
       playsinline

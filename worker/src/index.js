@@ -88,6 +88,16 @@ app.use('/api/*', cors({
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 }));
 
+// Capacitor serves the bundled Android UI from https://localhost. Let its
+// media reader use explicit bearer auth and ranges, never cross-site cookies.
+app.use('/files/*', cors({
+  origin: 'https://localhost',
+  allowMethods: ['GET', 'HEAD'],
+  allowHeaders: ['Authorization', 'Range', 'X-EdgeChat-File', 'X-EdgeChat-Proxy'],
+  exposeHeaders: ['Content-Disposition', 'Content-Range', 'X-EdgeChat-File', 'X-EdgeChat-Descriptor', 'X-EdgeChat-Size'],
+  maxAge: 600
+}));
+
 app.use('/api/*', async (c, next) => {
   if (c.req.method !== 'OPTIONS' && !new URL(c.req.url).pathname.startsWith('/api/integrations/')) {
     await enforceRateLimit(c.env.API_RATE_LIMITER, c.req.raw);

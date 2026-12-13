@@ -5,7 +5,7 @@ import api from '../api.js';
 import store from '../store.js';
 import TelegramNotificationSettings from '../components/settings/TelegramNotificationSettings.vue';
 import CacheSettings from '../components/settings/CacheSettings.vue';
-import { supportsCache } from '../pwa-cache.js';
+import { supportsMediaCache } from '../pwa-cache.js';
 import VisualEffectsSettings from '../components/settings/VisualEffectsSettings.vue';
 import WebPushSettings from '../components/settings/WebPushSettings.vue';
 import AndroidNotificationSettings from '../components/settings/AndroidNotificationSettings.vue';
@@ -411,7 +411,7 @@ async function changePassword() {
           </button>
         </section>
         <VisualEffectsSettings class="settings-section" />
-        <CacheSettings v-if="supportsCache" class="settings-section" />
+        <CacheSettings v-if="supportsMediaCache" class="settings-section" />
         <AndroidNotificationSettings v-if="isCapacitorAndroid" class="settings-section" />
         <WebPushSettings v-else class="settings-section" />
         <TelegramNotificationSettings class="settings-section" />

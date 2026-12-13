@@ -1,4 +1,4 @@
-import { isCapacitorAndroid } from './capacitor-platform.ts';
+import { getStoredNativeServerOrigin, isCapacitorAndroid } from './capacitor-platform.ts';
 import { isDemoMode } from './runtime.js';
 import { isGatewayMode } from './gateway.ts';
 import { getStoredToken, PRIMARY_AUTH_KEY } from './auth-storage.js';
@@ -6,8 +6,10 @@ import {
   getEntry, putEntry, deleteEntry, openOwner, resetCache, cacheUsage, setLimit, pruneRooms, tokenId,
 } from '../public/device-cache.js';
 
-export const supportsCache = !isDemoMode && !isCapacitorAndroid && !isGatewayMode
-  && typeof window !== 'undefined' && Boolean(globalThis.indexedDB && globalThis.crypto?.subtle && navigator.serviceWorker);
+export const supportsMediaCache = !isDemoMode && !isGatewayMode && typeof window !== 'undefined'
+  && Boolean(globalThis.indexedDB && globalThis.crypto?.subtle && (isCapacitorAndroid || navigator.serviceWorker));
+// The APK uses the encrypted video store but keeps its native session lifecycle.
+export const supportsCache = supportsMediaCache && !isCapacitorAndroid;
 
 let active = null;
 let epoch = 0;
@@ -31,12 +33,15 @@ export function finishLogout() {
   localStorage.removeItem(pendingLogout);
 }
 
+// Different server installations share one WebView origin on Android.
+const scopeToken = token => isCapacitorAndroid ? JSON.stringify([getStoredNativeServerOrigin(), token]) : token;
+export const mediaOwner = current;
 function current() {
-  return active && active.token === getStoredToken() ? active.owner : null;
+  return active && active.scope === scopeToken(getStoredToken()) ? active.owner : null;
 }
 
 export function cacheEnabled(userId) {
-  return Boolean(current() && Number(userId) === active.userId);
+  return Boolean(supportsCache && current() && Number(userId) === active.userId);
 }
 
 export const isOfflineSession = () => Boolean(active?.offline);
@@ -59,15 +64,17 @@ if (supportsCache) {
 }
 
 export async function startCache(session, token) {
-  if (!supportsCache || !session?.userId || !token) return;
+  if (!supportsMediaCache || !session?.userId || !token) return;
   const step = ++epoch;
   active = null;
   try {
     finishLogout();
-    const owner = await openOwner(token);
-    if (!owner || step !== epoch || getStoredToken() !== token) return;
+    const scope = scopeToken(token);
+    const owner = await openOwner(scope);
+    if (!owner || step !== epoch || scopeToken(getStoredToken()) !== scope) return;
     const { userId, username, displayName, avatarUrl, bio } = session;
-    active = { token, owner, userId: Number(userId) };
+    active = { scope, owner, userId: Number(userId) };
+    if (!supportsCache) return;
     // Never persist bearer credentials, admin privileges or login probes.
     await putEntry(owner, 'profile', {
       userId, username, displayName, avatarUrl, bio,
@@ -84,13 +91,13 @@ export async function offlineSession(token) {
     if (!owner) return null;
     const profile = await getEntry(owner, 'profile');
     if (!profile?.userId || !(profile.until > Date.now()) || step !== epoch || token !== getStoredToken()) return null;
-    active = { token, owner, userId: Number(profile.userId), offline: true };
+    active = { scope: token, owner, userId: Number(profile.userId), offline: true };
     return { ...profile, token, permissions: [], offline: true };
   } catch { return null; }
 }
 
 export async function closeCache() {
-  if (!supportsCache) return;
+  if (!supportsMediaCache) return;
   const owner = active?.owner;
   active = null;
   epoch++;
@@ -100,7 +107,7 @@ export async function closeCache() {
 
 export async function cachedSidebar(fetchSidebar) {
   const owner = current();
-  if (!owner) return fetchSidebar();
+  if (!supportsCache || !owner) return fetchSidebar();
   try {
     const payload = await fetchSidebar();
     if (current() === owner) {
@@ -146,7 +153,7 @@ export const writeSnapshot = (userId, key, value) => schedule(userId, key, (owne
 export const removeSnapshot = (userId, key) => schedule(userId, key, deleteEntry);
 
 async function assetCaches() {
-  if (!globalThis.caches) return [];
+  if (!supportsCache || !globalThis.caches) return [];
   return (await caches.keys()).filter(name => name.startsWith('edgechat-assets-'));
 }
 
@@ -171,8 +178,8 @@ export async function clearLocalCache() {
     active = null;
     epoch++;
     pending.clear();
-    const next = await openOwner(prior.token);
-    if (getStoredToken() === prior.token) active = { ...prior, owner: next };
+    const next = await openOwner(prior.scope);
+    if (scopeToken(getStoredToken()) === prior.scope) active = { ...prior, owner: next };
   }
   await Promise.all((await assetCaches()).map(name => caches.delete(name)));
   localStorage.setItem(clearEvent, crypto.randomUUID());
