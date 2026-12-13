@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/incoming_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/incoming_background"
+    android:fillViewport="true"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:id="@+id/incoming_panel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <LinearLayout
+            android:id="@+id/incoming_identity"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingTop="12dp"
+            android:paddingBottom="24dp">
+
+            <ImageView
+                android:layout_width="152dp"
+                android:layout_height="152dp"
+                android:background="@drawable/incoming_halo"
+                android:importantForAccessibility="no"
+                android:padding="0dp"
+                android:src="@drawable/ic_edgechat_foreground" />
+
+            <TextView
+                android:id="@+id/incoming_caller"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="22dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:maxLines="2"
+                android:saveEnabled="false"
+                android:textColor="#FFFFFF"
+                android:textSize="34sp" />
+
+            <TextView
+                android:id="@+id/incoming_kind"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:textColor="#A2EAD9"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_horizontal"
+            android:orientation="horizontal"
+            android:paddingBottom="18dp">
+
+            <Button
+                android:id="@+id/incoming_decline"
+                style="@style/IncomingCallAction"
+                android:drawableTop="@drawable/incoming_decline"
+                android:text="@string/decline_call" />
+
+            <Button
+                android:id="@+id/incoming_answer"
+                style="@style/IncomingCallAction"
+                android:text="@string/answer_call" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

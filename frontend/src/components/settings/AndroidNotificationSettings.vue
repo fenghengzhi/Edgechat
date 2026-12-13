@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue';
-import { nativeHuaweiPush, nativeOfflinePush, openNativeAppSettings } from '../../capacitor-platform.ts';
+import { nativeHuaweiPush, nativeOfflinePush, openNativeAppSettings, openNativeIncomingCallSettings } from '../../capacitor-platform.ts';
 import { useBrowserNotifications } from '../../composables/useBrowserNotifications.js';
 import { useI18n } from '../../i18n.js';
 import store from '../../store.js';
@@ -14,6 +14,7 @@ const ntfy = ref(null);
 const huawei = ref(null);
 const enablingHuawei = ref(false);
 const failed = ref(false);
+const settingsUnavailable = ref(false);
 const huaweiIssue = computed(() => {
   const state = huawei.value;
   if (!state?.available) return state?.requested ? 'settings.android.huaweiUnavailable' : '';
@@ -26,6 +27,16 @@ const huaweiIssue = computed(() => {
 let timer;
 let disposed = false;
 let retryHuaweiChange;
+
+async function openSettings(incomingCalls = false) {
+  settingsUnavailable.value = false;
+  try {
+    if (incomingCalls) await openNativeIncomingCallSettings();
+    else await openNativeAppSettings();
+  } catch {
+    settingsUnavailable.value = true;
+  }
+}
 
 function retryHuawei() {
   // Retry the user's actual action, including disabling previews or push itself.
@@ -92,7 +103,7 @@ onBeforeUnmount(() => {
   <section>
     <h2>{{ t('settings.android.title') }}</h2>
     <p>{{ t('settings.android.background') }}</p>
-    <UiButton v-if="notificationPermission === 'denied'" @click="openNativeAppSettings">
+    <UiButton v-if="notificationPermission === 'denied'" @click="openSettings()">
       {{ t('voice.openSettings') }}
     </UiButton>
     <UiButton v-else :disabled="busy" @click="refresh({ toggle: true })">{{ notificationActionLabel }}</UiButton>
@@ -145,7 +156,14 @@ onBeforeUnmount(() => {
       </template>
       <p v-if="failed && !huaweiIssue" role="alert">{{ t('settings.push.saveFailed') }}</p>
       <UiButton v-if="failed && !ntfy" :disabled="busy" @click="reload">{{ t('common.retry') }}</UiButton>
+      <h3>{{ t('settings.android.backgroundCalls') }}</h3>
+      <p>{{ t('settings.android.callConnection') }}</p>
+      <p v-if="huawei?.available || huawei?.requested">{{ t('settings.android.huaweiLaunch') }}</p>
+      <UiButton variant="secondary" @click="openSettings()">{{ t('voice.openSettings') }}</UiButton>
+      <p>{{ t('settings.android.callBanner') }}</p>
+      <UiButton variant="secondary" @click="openSettings(true)">{{ t('settings.android.callSettings') }}</UiButton>
     </template>
+    <p v-if="settingsUnavailable" role="alert">{{ t('settings.android.settingsUnavailable') }}</p>
   </section>
 </template>
 

@@ -12,7 +12,7 @@ object NativeInbox {
     private var current: InboxSession? = null
     private val recent = LinkedHashSet<String>()
     private var registeredInstance: String? = null
-    private var ringing: String? = null
+    private val ringing get() = IncomingCalls.current?.id
 
     @Synchronized
     fun session(context: Context): InboxSession? {
@@ -43,7 +43,7 @@ object NativeInbox {
                 HuaweiPush.disconnect(context, old)
                 InboxNotifications.clear(context, old.huawei != null)
             }
-            ringing = null
+            ringing?.let(IncomingCalls::clear)
             registeredInstance = null
             recent.clear()
             context.getSharedPreferences("inbox.latest", Context.MODE_PRIVATE).edit().clear().apply()
@@ -51,6 +51,9 @@ object NativeInbox {
         if (login == null) return false
         val next = if (sameUser) old!!.copy(mutedRooms = login.mutedRooms, silentRooms = login.silentRooms) else login
         if (next != old) replace(context, next)
+        IncomingCalls.current?.takeIf { next.muted("dm", it.room) }?.let {
+            dismissCall(context, it.id, ended = true)
+        }
         if (next.pushInstance.isNotEmpty() && (next != old || registeredInstance != next.pushInstance)) {
             runCatching { OfflinePushService.register(context, next) }
         }
@@ -109,14 +112,25 @@ object NativeInbox {
     }
 
     @Synchronized
+    internal fun hasEnded(id: String) = "ended:$id" in recent
+
+    @Synchronized
     fun dismissCall(context: Context, id: String, ended: Boolean = false) {
         if (id.isEmpty()) return
         if (ended) remember("ended:$id")
         if (session(context)?.huawei != null && (ringing == null || ringing == id)) {
             HuaweiNotification.dismissCall(context)
         }
-        if (ringing == id) ringing = null
+        IncomingCalls.clear(id)
         InboxNotifications.dismissCall(context, id)
+    }
+
+    @Synchronized
+    internal fun clearStaleCall(context: Context, source: InboxSession, previous: IncomingInvite?) {
+        val login = session(context) ?: return
+        if (login.key != source.key || IncomingCalls.current !== previous) return
+        if (previous != null) dismissCall(context, previous.id, ended = true)
+        else if (login.huawei != null) HuaweiNotification.dismissCall(context)
     }
 
     // Only the native WebSocket sends the returned acknowledgement. It is
@@ -136,7 +150,7 @@ object NativeInbox {
                 val users = event.optJSONArray("users") ?: return null
                 val caller = (0 until users.length()).mapNotNull { users.optJSONObject(it) }
                     .firstOrNull { it.optInt("id") == event.optInt("callerId") } ?: return null
-                if (incoming(context, login, event, caller.optString("name"), foreground)) {
+                if (incoming(context, login, event, caller.optString("name"))) {
                     return ack(event.getInt("roomId"))?.put("callId", event.getString("callId"))?.toString()
                 }
             }
@@ -173,21 +187,24 @@ object NativeInbox {
     }
 
     @Synchronized
-    fun incoming(context: Context, login: InboxSession, event: JSONObject, name: String, foreground: Boolean = false): Boolean {
+    fun presentFromWeb(context: Context, event: JSONObject): Boolean {
+        val login = session(context) ?: return false
+        // Suppress a delayed WebView event after an answer, decline or hangup.
+        if (hasEnded(event.optString("callId"))) return true
+        return incoming(context, login, event, event.optString("name"))
+    }
+
+    @Synchronized
+    fun incoming(context: Context, login: InboxSession, event: JSONObject, name: String): Boolean {
         val current = session(context)?.takeIf { it.key == login.key } ?: return false
         val id = event.optString("callId")
         val room = event.optInt("roomId")
-        val expires = event.optLong("expiresAt")
-        val media = event.optString("media")
-        if (room <= 0 || current.muted("dm", room) || name.isBlank() || media !in setOf("audio", "video")) return false
-        if (!id.matches(Regex("[a-fA-F0-9-]{36}")) || expires <= System.currentTimeMillis()) return false
-        if ("ended:$id" in recent) return false
-        if (ringing == id || foreground) return true
-        ringing?.let { dismissCall(context, it, ended = true) }
         val title = if (current.huawei?.preview == false) "EdgeChat" else name
-        if (!InboxNotifications.incoming(context, current, room, id, title, media, expires)) return false
-        ringing = id
-        return true
+        val invite = IncomingInvite(id, room, title, event.optString("media"), event.optLong("expiresAt"))
+        if (!invite.active(System.currentTimeMillis()) || current.muted("dm", room) || hasEnded(id)) return false
+        if (ringing == id) return true
+        ringing?.let { dismissCall(context, it, ended = true) }
+        return IncomingCalls.show(context, current, invite)
     }
 
     @Synchronized

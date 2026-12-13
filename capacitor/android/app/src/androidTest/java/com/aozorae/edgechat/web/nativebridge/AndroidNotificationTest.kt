@@ -14,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -22,6 +23,18 @@ class AndroidNotificationTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val manager = context.getSystemService(NotificationManager::class.java)
+
+    @Before
+    fun prepareTestNotifications() {
+        // Never reconfigure a signed-in installation. Some Huawei API 31 builds already enforce
+        // POST_NOTIFICATIONS, so check for the platform permission as well as the API level.
+        assumeTrue(NativeInbox.session(context) == null)
+        if (Build.VERSION.SDK_INT >= 28 && !manager.areNotificationsEnabled() &&
+            runCatching { context.packageManager.getPermissionInfo(Manifest.permission.POST_NOTIFICATIONS, 0) }.isSuccess
+        ) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     private fun find(tag: String) = manager.activeNotifications.find { it.tag == tag }?.notification
 
@@ -35,12 +48,41 @@ class AndroidNotificationTest {
         throw AssertionError("Timed out checking notification $tag, visible=$visible")
     }
 
+    private fun assertRinging(id: String, media: String, name: String): IncomingInvite {
+        val invite = requireNotNull(IncomingCalls.current)
+        assertEquals(id, invite.id)
+        assertEquals(media, invite.media)
+        assertEquals(name, invite.title)
+        assertSame(invite, IncomingCalls.snapshot(id))
+        val call = awaitNotification("edgechat:call:$id")!!
+        assertEquals(Notification.CATEGORY_CALL, call.category)
+        assertEquals(Notification.VISIBILITY_PRIVATE, call.visibility)
+        assertTrue((call.flags and Notification.FLAG_ONGOING_EVENT) != 0)
+        assertTrue((call.flags and Notification.FLAG_INSISTENT) != 0)
+        assertEquals(IncomingCalls.displayIntent(context, id), call.contentIntent)
+        assertEquals(2, call.actions.size)
+        assertTrue(call.actions.any { it.actionIntent == IncomingCalls.declineIntent(context, NativeInbox.session(context)!!, invite) })
+        assertNotEquals(call.actions[0].actionIntent, call.actions[1].actionIntent)
+        if (Build.VERSION.SDK_INT >= 26) {
+            assertEquals("edgechat_incoming_calls", call.channelId)
+            assertTrue(call.timeoutAfter in 1L..35_000L)
+        }
+        val fullScreen = Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()
+        if (fullScreen) assertEquals(call.contentIntent, call.fullScreenIntent)
+        else assertNull(call.fullScreenIntent)
+        if (Build.VERSION.SDK_INT >= 31 && fullScreen) {
+            // Android owns the localized labels in its CallStyle template.
+            assertEquals(Notification.CallStyle::class.java.name, call.extras.getString(Notification.EXTRA_TEMPLATE))
+        } else {
+            val label = if (media == "audio") R.string.incoming_audio else R.string.incoming_video
+            assertEquals(context.getString(label), call.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        }
+        assertEquals(name, call.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        return invite
+    }
+
     @Test
     fun huaweiAcknowledgesOnlyHandledEventsAndRespectsPreviewConsent() {
-        assumeTrue(NativeInbox.session(context) == null)
-        if (Build.VERSION.SDK_INT >= 33) {
-            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
-        }
         val login = InboxSession("https://127.0.0.1:1", 123, "test-session", setOf("dm:2", "public:7", "private:8"),
             silentRooms = setOf("private:10"))
         val binding = HuaweiSubscription(token = "test-huawei-token")
@@ -98,12 +140,15 @@ class AndroidNotificationTest {
                 .put("users", JSONArray().put(JSONObject().put("id", 10).put("name", "Alex")))
                 .put("expiresAt", System.currentTimeMillis() + 35_000)
             assertEquals(id, ack(call).getString("callId"))
-            val incoming = awaitNotification("edgechat:call:$id")!!
-            assertEquals("EdgeChat", incoming.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
-            assertEquals(context.getString(R.string.incoming_audio),
-                incoming.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            val incoming = assertRinging(id, "audio", "EdgeChat")
+            assertTrue(NativeInbox.presentFromWeb(context, call.put("name", "Alex")))
+            assertSame(incoming, IncomingCalls.current)
             assertNull(NativeInbox.receive(context, login, call.put("type", "call_ended")))
+            assertNull(IncomingCalls.current)
+            awaitNotification("edgechat:call:$id", false)
             assertNull(NativeInbox.receive(context, login, call.put("type", "call_invite")))
+            assertTrue(NativeInbox.presentFromWeb(context, call))
+            assertNull(IncomingCalls.current)
             NativeInbox.setHuawei(context, NativeInbox.session(context)!!, binding.copy(preview = true))
             assertEquals(6, ack(dm(6)).getInt("roomId"))
             val revealed = awaitNotification("edgechat:dm:6")!!
@@ -127,10 +172,6 @@ class AndroidNotificationTest {
 
     @Test
     fun backgroundMessageAndVideoInviteAreScopedToTheLogin() {
-        assumeTrue(NativeInbox.session(context) == null)
-        if (Build.VERSION.SDK_INT >= 33) {
-            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
-        }
         val login = InboxSession("https://127.0.0.1:1", 123, "test-session", setOf("dm:2"))
         val id = UUID.randomUUID().toString()
         val tag = "edgechat:call:$id"
@@ -148,28 +189,59 @@ class AndroidNotificationTest {
             NativeInbox.receive(context, login, message.put("roomId", 2))
             val invite = JSONObject().put("media", "video").put("callId", id).put("roomId", 1)
                 .put("expiresAt", System.currentTimeMillis() + 35_000)
-            NativeInbox.incoming(context, login, invite, "Alex")
-            val call = awaitNotification(tag)!!
-            assertEquals(Notification.CATEGORY_CALL, call.category)
-            assertEquals(2, call.actions.size)
-            if (Build.VERSION.SDK_INT >= 26) assertTrue(call.timeoutAfter in 1L..35_000L)
+            assertTrue(NativeInbox.incoming(context, login, invite, "Alex"))
+            val incoming = assertRinging(id, "video", "Alex")
             assertNull(find("edgechat:dm:2"))
             assertEquals("Hello", find("edgechat:dm:1")!!.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
-            fun answer(key: String) = Intent("com.aozorae.edgechat.web.OPEN_NOTIFICATION")
-                .putExtra("loginKey", key).putExtra("callId", id).putExtra("roomKind", "dm")
-                .putExtra("roomId", 1).putExtra("notificationAction", "answer").putExtra("media", "video")
-                .putExtra("expiresAt", invite.getLong("expiresAt"))
-            assertNull(InboxNotifications.consume(context, answer("old-login")))
-            val intent = answer(login.key)
+            val intent = InboxNotifications.answerIntent(context, login, incoming)
+            assertNull(InboxNotifications.consume(context, Intent(intent).putExtra("loginKey", "old-login")))
+            assertSame(incoming, IncomingCalls.current)
             val target = InboxNotifications.consume(context, intent)!!
             assertEquals("answer", target.getString("action"))
             assertEquals(id, target.getString("callId"))
+            assertEquals("video", target.getString("media"))
+            assertEquals(1, target.getInt("id"))
+            assertEquals(invite.getLong("expiresAt"), target.getLong("expiresAt"))
             assertNull(InboxNotifications.consume(context, intent))
+            assertNull(IncomingCalls.current)
+            assertFalse(NativeInbox.incoming(context, login, invite, "Alex"))
             awaitNotification(tag, false)
         } finally {
             NativeInbox.configure(context, null)
         }
         assertNull(InboxStorage.load(context))
         awaitNotification("edgechat:dm:1", false)
+    }
+
+    @Test
+    fun expiredOrSupersededCallsCannotKeepRingingOrDismissAnotherCall() {
+        val login = InboxSession("https://127.0.0.1:1", 123, "test-session", setOf("dm:2"))
+        fun event(id: String, ttl: Long) = JSONObject().put("callId", id).put("media", "audio")
+            .put("roomId", 1).put("expiresAt", System.currentTimeMillis() + ttl)
+        val first = UUID.randomUUID().toString()
+        val next = UUID.randomUUID().toString()
+        try {
+            NativeInbox.configure(context, login)
+            assertFalse(NativeInbox.incoming(context, login, event(first, -1), "Alex"))
+            assertFalse(NativeInbox.incoming(context, login, event(first, 35_000).put("roomId", 2), "Alex"))
+            assertNull(IncomingCalls.current)
+            assertTrue(NativeInbox.incoming(context, login, event(first, 35_000), "Alex"))
+            awaitNotification("edgechat:call:$first")
+            val previous = requireNotNull(IncomingCalls.current)
+            assertTrue(NativeInbox.incoming(context, login, event(next, 2_000), "Sam"))
+            assertNull(IncomingCalls.snapshot(first))
+            NativeInbox.clearStaleCall(context, login, previous)
+            NativeInbox.receive(context, login, JSONObject().put("type", "call_ended").put("callId", first))
+            IncomingCalls.decline(context, first)
+            assertEquals(next, IncomingCalls.current?.id)
+            awaitNotification("edgechat:call:$first", false)
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            while (IncomingCalls.current != null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50)
+            assertNull(IncomingCalls.current)
+            awaitNotification("edgechat:call:$next", false)
+            assertFalse(NativeInbox.incoming(context, login, event(next, 35_000), "Sam"))
+        } finally {
+            NativeInbox.configure(context, null)
+        }
     }
 }

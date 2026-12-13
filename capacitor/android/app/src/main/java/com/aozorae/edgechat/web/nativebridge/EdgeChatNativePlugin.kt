@@ -121,11 +121,30 @@ class EdgeChatNativePlugin : Plugin() {
 
     @PluginMethod
     fun openAppSettings(call: PluginCall) {
-        // 用户选择“不再询问”后系统不再弹窗，提供直达本应用权限页的恢复入口。
-        activity.startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
-        )
-        call.resolve()
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        if (startSettings(intent)) call.resolve() else call.reject("无法打开应用设置")
+    }
+
+    @PluginMethod
+    fun openIncomingCallSettings(call: PluginCall) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // The user may open settings before the first call has created its channel.
+            InboxNotifications.channels(context)
+            val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, INCOMING_CALL_CHANNEL)
+            if (startSettings(intent)) return call.resolve()
+        }
+        openAppSettings(call)
+    }
+
+    private fun startSettings(intent: Intent): Boolean = try {
+        activity.startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     @PluginMethod
@@ -152,11 +171,13 @@ class EdgeChatNativePlugin : Plugin() {
     }
 
     override fun handleOnResume() {
+        IncomingCalls.foreground(activity)
         NativeInbox.resumed = true
         if (NativeInbox.session(context) != null) InboxService.start(context)
     }
 
     override fun handleOnPause() {
+        IncomingCalls.foreground(null)
         NativeInbox.resumed = false
     }
 
@@ -227,15 +248,12 @@ class EdgeChatNativePlugin : Plugin() {
 
     @PluginMethod
     fun showIncomingCall(call: PluginCall) {
-        NativeInbox.session(context)?.let {
-            NativeInbox.incoming(context, it, call.data, call.getString("name").orEmpty())
-        }
-        call.resolve()
+        call.resolve(JSObject().put("shown", NativeInbox.presentFromWeb(context, call.data)))
     }
 
     @PluginMethod
     fun dismissCall(call: PluginCall) {
-        NativeInbox.dismissCall(context, call.getString("callId").orEmpty())
+        NativeInbox.dismissCall(context, call.getString("callId").orEmpty(), ended = true)
         call.resolve()
     }
 

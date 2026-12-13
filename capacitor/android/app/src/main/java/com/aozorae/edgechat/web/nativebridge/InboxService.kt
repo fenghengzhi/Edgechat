@@ -221,8 +221,11 @@ class InboxService : Service() {
                         setConnected(true)
                         attempt = 0
                         HuaweiPush.onConnected(this@InboxService, account.key)
-                        val roomId = event.optInt("pendingRoomId")
-                        if (roomId > 0) recoverInvite(account, roomId)
+                        // A hangup could have been missed during a network change. Check the
+                        // ringing room as well, even when the server has already dropped its hint.
+                        val roomId = event.optInt("pendingRoomId").takeIf { it > 0 } ?: IncomingCalls.current?.room
+                        if (roomId != null) recoverInvite(account, roomId)
+                        else NativeInbox.clearStaleCall(this@InboxService, account, null)
                     }
                     "room_message", "call_invite", "call_ended", "call_negotiate" -> {
                         if (event.optString("type") != "room_message") {
@@ -247,6 +250,7 @@ class InboxService : Service() {
     }
 
     private fun recoverInvite(account: InboxSession, roomId: Int) {
+        val previous = IncomingCalls.current
         val request = account.inboxRequest(roomId)
         pending?.cancel()
         pending = client.newCall(request)
@@ -256,19 +260,27 @@ class InboxService : Service() {
             }
 
             override fun onResponse(call: Call, response: Response) {
-                val invite = response.use {
+                val result = response.use {
                     if (!it.isSuccessful) null else runCatching {
-                        JSONObject(it.peekBody(64 * 1024L).string()).optJSONObject("invite")
+                        JSONObject(it.peekBody(64 * 1024L).string())
                     }.getOrNull()
                 }
                 worker.post {
                     if (pending !== call) return@post
                     pending = null
-                    val current = session ?: return@post
+                    val current = session?.takeIf { it.key == account.key } ?: return@post
+                    if (result == null || !result.has("invite")) return@post
+                    if (result.isNull("invite")) {
+                        if (previous == null || previous.room == roomId) {
+                            NativeInbox.clearStaleCall(this@InboxService, current, previous)
+                        }
+                        return@post
+                    }
+                    val invite = result.optJSONObject("invite")
                     if (invite?.optString("type") == "call_invite" && invite.optInt("roomId") == roomId &&
                         invite.optInt("calleeId") == current.userId && invite.optLong("expiresAt") > System.currentTimeMillis()
                     ) {
-                        NativeInbox.receive(this@InboxService, current, invite)
+                        NativeInbox.receive(this@InboxService, current, invite)?.let { socket?.send(it) }
                     }
                 }
             }

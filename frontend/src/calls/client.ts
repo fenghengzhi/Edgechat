@@ -311,7 +311,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError, prepareM
     }
     if (!call || event.callId !== call.callId) return;
     if (event.type === 'call_ended') {
-      if (event.reason === 'rejected') onError(new Error('call.rejected'));
+      if (event.reason === 'rejected' && userId === call.callerId) onError(new Error('call.rejected'));
       if (event.reason === 'timeout') onError(new Error('call.noAnswer'));
       if (event.reason === 'limit') onError(new Error('call.limit'));
       reset(); return;
@@ -340,33 +340,57 @@ export function createVoiceCallClient({ api, userId, onChange, onError, prepareM
     }
   }
   function receive(event: CallEvent) {
-    recovery++;
+    const request = ++recovery;
     const epoch = generation;
-    eventQueue = eventQueue.then(() => handleEvent(event)).catch(error => {
+    let checking: Promise<void> | undefined;
+    eventQueue = eventQueue.then(() => {
+      // A suspended WebView may miss a hangup. Verify the new invite without
+      // blocking the event queue, so a live hangup can still cancel the lookup.
+      if (event.type === 'call_invite' && phase === 'incoming' && call?.callId !== event.callId) {
+        if (request === recovery && event.calleeId === userId && event.expiresAt > Date.now()) {
+          checking = recoverInvite(event.roomId);
+        }
+        return;
+      }
+      return handleEvent(event);
+    }).catch(error => {
       if (epoch === generation) return fail(error);
     });
-    return eventQueue;
+    return eventQueue.then(() => checking);
   }
   async function recoverInvite(roomId: number, notification?: CallNotificationAction, mode: CallMode = 'auto') {
     // A notification action authorizes exactly one invite, including its media type.
     const matches = (session: CallSession) => !!notification && session.roomId === roomId && session.calleeId === userId
       && session.callId === notification.callId && session.media === notification.media
       && session.expiresAt === notification.expiresAt && session.expiresAt > Date.now();
-    if (call && (!notification || phase !== 'incoming' || !matches(call))) return;
+    if (call && phase !== 'incoming') return;
     // A passive room/inbox refresh must not invalidate a pending notification answer.
     const request = notification ? ++recovery : recovery;
     const epoch = generation;
+    const current = () => request === recovery && epoch === generation && (!call || phase === 'incoming');
+    let invite: CallEvent | null;
     try {
-      const { invite } = await api.callPending(roomId);
-      if (!invite || invite.type !== 'call_invite' || invite.roomId !== roomId) return;
-      if (notification && !matches(invite)) return;
-      if (!call && request === recovery && epoch === generation) await receive(invite);
-      if (!notification || !call || phase !== 'incoming' || !matches(call)) return;
-      if (notification.action === 'answer') await accept(mode);
-      if (notification.action === 'decline') await hangup();
+      ({ invite } = await api.callPending(roomId));
     } catch {
-      // The live inbox can still deliver an invitation when the recovery request is unavailable.
+      if (notification?.action === 'answer' && current()) onError(new Error('call.connectionFailed'));
+      return;
     }
+    if (invite === null) {
+      if (!current()) return;
+      if (call?.roomId === roomId) reset();
+      if (notification?.action === 'answer') onError(new Error('call.ended'));
+      return;
+    }
+    if (invite?.type !== 'call_invite' || invite.roomId !== roomId || invite.calleeId !== userId ||
+        !(invite.expiresAt > Date.now()) || (notification && !matches(invite))) return;
+    // The server grants at most one call lease per user, across all rooms.
+    if (current() && call?.callId !== invite.callId) {
+      if (call) reset();
+      await receive(invite);
+    }
+    if (!notification || !call || phase !== 'incoming' || !matches(call)) return;
+    if (notification.action === 'answer') await accept(mode);
+    if (notification.action === 'decline') await hangup();
   }
   async function changeCamera(target: CameraFacing) {
     const local = stream;

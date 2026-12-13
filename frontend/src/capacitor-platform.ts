@@ -67,12 +67,13 @@ interface EdgeChatNativePlugin {
 		requested: boolean;
 		registered: boolean;
 	}>;
-	showIncomingCall(options: IncomingCall): Promise<void>;
+	showIncomingCall(options: IncomingCall): Promise<{ shown: boolean }>;
 	dismissCall(options: { callId: string }): Promise<void>;
 	requestMicrophonePermission(): Promise<{
 		state: "granted" | "denied" | "prompt" | "prompt-with-rationale";
 	}>;
 	openAppSettings(): Promise<void>;
+	openIncomingCallSettings(): Promise<void>;
 	pickFile(options: { accept: string }): Promise<NativeFileResult>;
 	saveFile(options: { origin: string; path: string; token: string; name: string }): Promise<{ cancelled?: boolean }>;
 	checkNotificationPermission(): Promise<{
@@ -108,6 +109,10 @@ export async function requestNativeMicrophonePermission() {
 
 export async function openNativeAppSettings() {
 	if (isCapacitorAndroid) await EdgeChatNative.openAppSettings();
+}
+
+export async function openNativeIncomingCallSettings() {
+	if (isCapacitorAndroid) await EdgeChatNative.openIncomingCallSettings();
 }
 
 export function queueNativeRoomTarget(target: NativeRoomTarget) {

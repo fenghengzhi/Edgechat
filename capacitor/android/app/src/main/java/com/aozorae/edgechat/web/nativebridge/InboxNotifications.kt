@@ -1,6 +1,7 @@
 package com.aozorae.edgechat.web.nativebridge
 
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,8 +13,6 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
@@ -27,7 +26,7 @@ import okhttp3.Request
 
 private const val OPEN = "com.aozorae.edgechat.web.OPEN_NOTIFICATION"
 private const val MESSAGES = "edgechat_messages"
-private const val CALLS = "edgechat_incoming_calls"
+internal const val INCOMING_CALL_CHANNEL = "edgechat_incoming_calls"
 private const val NOTIFICATION_ID = 1
 
 @SuppressLint("MissingPermission")
@@ -42,16 +41,16 @@ internal object InboxNotifications {
         val messages = NotificationChannel(MESSAGES, context.getString(R.string.notification_channel_name),
             NotificationManager.IMPORTANCE_HIGH)
         messages.description = context.getString(R.string.notification_channel_description)
-        val calls = NotificationChannel(CALLS, context.getString(R.string.incoming_channel),
+        val calls = NotificationChannel(INCOMING_CALL_CHANNEL, context.getString(R.string.incoming_channel),
             NotificationManager.IMPORTANCE_HIGH)
         calls.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
         manager.createNotificationChannels(listOf(messages, calls))
     }
 
-    private fun tap(context: Context, login: InboxSession, kind: String, room: Int, action: String = "open",
-                    callId: String = "", media: String = "", expires: Long = 0): PendingIntent {
-        val intent = Intent(context, MainActivity::class.java).apply {
+    private fun openIntent(context: Context, login: InboxSession, kind: String, room: Int, action: String = "open",
+                    callId: String = "", media: String = "", expires: Long = 0): Intent =
+        Intent(context, MainActivity::class.java).apply {
             this.action = OPEN
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             data = Uri.Builder().scheme("edgechat-notification").authority(kind).appendPath(room.toString())
@@ -64,9 +63,13 @@ internal object InboxNotifications {
             putExtra("expiresAt", expires)
             putExtra("notificationAction", action)
         }
-        return PendingIntent.getActivity(context, login.key.hashCode(), intent,
+
+    fun answerIntent(context: Context, login: InboxSession, invite: IncomingInvite) =
+        openIntent(context, login, "dm", invite.room, "answer", invite.id, invite.media, invite.expiresAt)
+
+    private fun tap(context: Context, login: InboxSession, intent: Intent) =
+        PendingIntent.getActivity(context, login.key.hashCode(), intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    }
 
     fun consume(context: Context, intent: Intent?): JSObject? {
         if (intent != null && intent.action != OPEN) return HuaweiNotification.consume(context, intent)
@@ -86,7 +89,7 @@ internal object InboxNotifications {
         val expires = intent.getLongExtra("expiresAt", 0)
         val action = intent.getStringExtra("notificationAction") ?: return null
         if (expires <= System.currentTimeMillis() || action !in setOf("open", "answer", "decline")) return null
-        NativeInbox.dismissCall(context, id)
+        NativeInbox.dismissCall(context, id, ended = action != "open")
         return target.put("callId", id).put("media", intent.getStringExtra("media"))
             .put("action", action).put("expiresAt", expires)
     }
@@ -98,37 +101,42 @@ internal object InboxNotifications {
             .getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    fun incoming(context: Context, login: InboxSession, room: Int, id: String, name: String, media: String, expires: Long): Boolean {
-        if (!canNotify(context, CALLS)) return false
-        val manager = NotificationManagerCompat.from(context)
-        val video = media == "video"
+    fun incoming(context: Context, login: InboxSession, invite: IncomingInvite): Boolean {
+        if (!canNotify(context, INCOMING_CALL_CHANNEL)) return false
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val fullScreen = Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()
+        val video = invite.media == "video"
         val type = context.getString(if (video) R.string.incoming_video else R.string.incoming_audio)
-        val caller = Person.Builder().setName(name.take(96)).setImportant(true).build()
-        fun intent(action: String) = tap(context, login, "dm", room, action, id, media, expires)
-        val timeout = (expires - System.currentTimeMillis()).coerceIn(1L, 45000L)
-        // A distributor can wake us without a foreground service. CallStyle would
-        // require a full-screen intent in that case. Use two explicit actions.
-        val notification = NotificationCompat.Builder(context, CALLS)
+        val caller = Person.Builder().setName(invite.title.take(96)).setImportant(true).build()
+        val display = IncomingCalls.displayIntent(context, invite.id)
+        val decline = IncomingCalls.declineIntent(context, login, invite)
+        val answer = tap(context, login, answerIntent(context, login, invite))
+        val builder = NotificationCompat.Builder(context, INCOMING_CALL_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_edgechat).setContentTitle(caller.name).setContentText(type)
-            .addPerson(caller)
-            .addAction(0, context.getString(R.string.decline_call), intent("decline"))
-            .addAction(0, context.getString(R.string.answer_call), intent("answer"))
             .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setTimeoutAfter(timeout)
-            .setContentIntent(intent("open")).setAutoCancel(true)
+            .setTimeoutAfter((invite.expiresAt - System.currentTimeMillis()).coerceIn(1L, 45_000L))
+            .setContentIntent(display).setOngoing(true)
             .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
-            .build()
-        try {
-            manager.notify("edgechat:call:$id", NOTIFICATION_ID, notification)
+        if (fullScreen) builder.setFullScreenIntent(display, true)
+        if (Build.VERSION.SDK_INT >= 31 && fullScreen) {
+            builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer).setIsVideo(video))
+        } else {
+            builder.addPerson(caller)
+                .addAction(0, context.getString(R.string.decline_call), decline)
+                .addAction(0, context.getString(R.string.answer_call), answer)
+        }
+        // Let the OS loop the user's ringtone and enforce channel settings, silent mode and DND.
+        val notification = builder.build()
+        notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        return try {
+            manager.notify("edgechat:call:${invite.id}", NOTIFICATION_ID, notification)
+            true
         } catch (_: SecurityException) {
-            return false
+            false
+        } catch (_: IllegalArgumentException) {
+            false
         }
-        if (Build.VERSION.SDK_INT < 26) {
-            val app = context.applicationContext
-            Handler(Looper.getMainLooper()).postDelayed({ dismissCall(app, id) }, timeout)
-        }
-        return true
     }
 
     fun dismissCall(context: Context, id: String) {
@@ -154,7 +162,7 @@ internal object InboxNotifications {
         val builder = NotificationCompat.Builder(context, MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_edgechat).setColor(context.getColor(R.color.edgechat_notification))
             .setContentTitle(name.take(96).ifBlank { "EdgeChat" }).setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setContentIntent(tap(context, login, kind, room))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setContentIntent(tap(context, login, openIntent(context, login, kind, room)))
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true).setPriority(NotificationCompat.PRIORITY_HIGH)
         val version = java.util.UUID.randomUUID().toString()

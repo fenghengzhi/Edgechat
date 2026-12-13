@@ -25,6 +25,15 @@
 
         </activity>
 
+        <activity
+            android:name=".nativebridge.IncomingCallActivity"
+            android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.incoming"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:launchMode="singleTask"
+            android:exported="false" />
+        <receiver android:name=".nativebridge.DeclineCallReceiver" android:exported="false" />
+
         <service
             android:name=".nativebridge.ActiveCallService"
             android:foregroundServiceType="microphone|camera"
@@ -52,6 +61,7 @@
     </application>
 
     <!-- Permissions -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

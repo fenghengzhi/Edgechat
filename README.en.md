@@ -233,7 +233,11 @@ The APK bundles the Vue frontend and uses the package name `com.aozorae.edgechat
 
 On Huawei phones with APK support and HMS Core, download the signed `edgechat-huawei` artifact from the same workflow. Its separate package `com.fenghengzhi.edgechat` requires a fresh login. In Settings, enable message and call notifications and then Huawei Push. The system can display private message and voice or video call alerts after Android reclaims the app process. Previews are off by default. Enabling them shares names and preview text with Huawei.
 
-The background connection has a persistent notification. Other devices can optionally install [ntfy](https://ntfy.sh/), enable UnifiedPush with the default server `ntfy.sh`, then enable offline alerts in EdgeChat. This requires Web Push on the server. Choose one offline provider per device. Force stops and battery restrictions can prevent delivery.
+While the background service is connected, voice and video calls have a native incoming call card with Answer and Decline actions. Where permitted, Android can show the full-screen call on the lock screen. Answering may require unlocking and granting microphone or camera access. Ringing respects silent mode, Do Not Disturb and notification channel settings. Hangup, answer on another device and timeout dismiss the alert.
+
+Keep the persistent connection notification enabled and allow background operation. If Android reclaims the service, Huawei Push can still display a notification. Continuous ringing, full-screen controls and immediate cancellation on hangup require a live connection. The app checks for pending calls on reconnect.
+
+Other devices can optionally install [ntfy](https://ntfy.sh/), enable UnifiedPush with the default server `ntfy.sh`, then enable offline alerts in EdgeChat. This requires Web Push on the server. Choose one offline provider per device. Force stops and battery restrictions can prevent delivery.
 
 The legacy Jetpack Compose client has been retired. The server continues to provide `/api/v1`.
 

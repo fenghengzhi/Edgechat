@@ -208,6 +208,22 @@ test('declining on cold start does not access the microphone', async t => {
   assert.deepEqual(h.actions.map(action => action.type), ['reject']);
 });
 
+test('a native decline shows the rejection only to the caller', async t => {
+  const caller = clientHarness();
+  const callee = clientHarness({ userId: 2, clientId: calleeClient });
+  t.after(caller.client.reset);
+  t.after(callee.client.reset);
+  await caller.client.start(room, 'auto');
+  const invite = { ...caller.states.at(-1).call, type: 'call_invite', expiresAt: Date.now() + CALL_RING_MS };
+  await callee.client.receive(invite);
+  const ended = { ...invite, type: 'call_ended', reason: 'rejected' };
+  await callee.client.receive(ended);
+  await caller.client.receive(ended);
+  assert.equal(callee.states.at(-1).phase, 'idle');
+  assert.deepEqual(callee.errors, []);
+  assert.equal(caller.errors.at(-1).message, 'call.rejected');
+});
+
 test('Android notification answer survives the reconnect snapshot racing with it', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const h = clientHarness({ userId: 2, clientId: calleeClient });
@@ -225,6 +241,70 @@ test('Android notification answer survives the reconnect snapshot racing with it
   t.mock.timers.tick(12_001);
   assert.equal(h.states.at(-1).phase, 'connected');
   assert.deepEqual(h.actions.map(action => action.type), ['accept']);
+});
+
+test('a verified replacement invite supersedes a missed hangup without rejecting the new caller', async t => {
+  const h = clientHarness({ userId: 2, clientId: calleeClient });
+  t.after(h.client.reset);
+  const first = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'audio', expiresAt: Date.now() + CALL_RING_MS };
+  const second = { ...first, roomId: 5, callerId: 3, callId: crypto.randomUUID(), media: 'video' };
+  await h.client.receive(first);
+  h.api.callPending = async roomId => ({ invite: roomId === second.roomId ? second : null });
+  await h.client.receive(second);
+  assert.equal(h.states.at(-1).call.callId, second.callId);
+  assert.equal(h.states.at(-1).phase, 'incoming');
+  await h.client.receive(first);
+  assert.equal(h.states.at(-1).call.callId, second.callId);
+  assert.deepEqual(h.actions, []);
+});
+
+test('an Android answer replaces a stale incoming prompt only for the exact verified invite', async t => {
+  const h = clientHarness({ userId: 2, clientId: calleeClient });
+  t.after(h.client.reset);
+  const first = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'video', expiresAt: Date.now() + CALL_RING_MS };
+  const second = { ...first, callId: crypto.randomUUID(), media: 'audio' };
+  await h.client.receive(first);
+  h.api.callPending = async () => ({ invite: second });
+  await h.client.recoverInvite(4, { ...first, action: 'answer' });
+  assert.deepEqual(h.actions, []);
+  await h.client.recoverInvite(4, { ...second, action: 'answer' });
+  assert.equal(h.states.at(-1).phase, 'connecting');
+  assert.deepEqual(h.actions.map(a => [a.type, a.callId, a.media]), [['accept', second.callId, 'audio']]);
+});
+
+test('a hangup invalidates a replacement check without waiting on the network', async t => {
+  const h = clientHarness({ userId: 2 });
+  t.after(h.client.reset);
+  const first = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'audio', expiresAt: Date.now() + CALL_RING_MS };
+  const second = { ...first, callId: crypto.randomUUID() };
+  await h.client.receive(first);
+  const pending = Promise.withResolvers();
+  h.api.callPending = () => pending.promise;
+  const checking = h.client.receive(second);
+  await new Promise(resolve => setImmediate(resolve));
+  await h.client.receive({ ...second, type: 'call_ended' });
+  pending.resolve({ invite: second });
+  await checking;
+  assert.equal(h.states.some(state => state.call?.callId === second.callId), false);
+  assert.deepEqual(h.actions, []);
+});
+
+test('Android answer reports network failure and clears the prompt only when the server confirms it ended', async t => {
+  const h = clientHarness({ userId: 2 });
+  t.after(h.client.reset);
+  const invite = { type: 'call_invite', callId, roomId: 4, callerId: 1, calleeId: 2, media: 'audio', expiresAt: Date.now() + CALL_RING_MS };
+  await h.client.receive(invite);
+  h.api.callPending = async () => { throw new Error('offline'); };
+  await h.client.recoverInvite(4);
+  assert.deepEqual(h.errors, []);
+  await h.client.recoverInvite(4, { ...invite, action: 'answer' });
+  assert.equal(h.errors.at(-1).message, 'call.connectionFailed');
+  assert.equal(h.states.at(-1).phase, 'incoming');
+  h.api.callPending = async () => ({ invite: null });
+  await h.client.recoverInvite(4, { ...invite, action: 'answer' });
+  assert.equal(h.errors.at(-1).message, 'call.ended');
+  assert.equal(h.states.at(-1).phase, 'idle');
+  assert.deepEqual(h.actions, []);
 });
 
 test('accept without a signaling response times out and releases the microphone', async t => {

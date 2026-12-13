@@ -19,22 +19,31 @@ export function useVoiceCall({ userId, error, notifyIncoming, shouldRing, notifi
   function syncIncomingAlert() {
     const { phase, call } = state.value;
     if (phase !== 'incoming' || !call) return;
-    if (isCapacitorAndroid && document.visibilityState === 'hidden') {
+    if (isCapacitorAndroid) {
       ringer.stop();
-      if (notificationsEnabled.value && shouldRing(call) && call.expiresAt > Date.now()) {
-        void showNativeCall({
-          callId: call.callId, roomId: call.roomId, media: call.media, expiresAt: call.expiresAt, name: call.name
-        }).catch(() => {});
-      }
+      if (!shouldRing(call) || call.expiresAt <= Date.now()) return;
+      const fallback = () => {
+        if (state.value.phase === 'incoming' && state.value.call?.callId === call.callId &&
+          document.visibilityState !== 'hidden' && call.expiresAt > Date.now() && shouldRing(call)) ringer.start();
+      };
+      if (!notificationsEnabled.value) return fallback();
+      void showNativeCall({
+        callId: call.callId, roomId: call.roomId, media: call.media, expiresAt: call.expiresAt, name: call.name
+      }).then(result => { if (!result?.shown) fallback(); }, fallback);
       return;
     }
-    if (isCapacitorAndroid) void dismissNativeCall(call.callId).catch(() => {});
     if (shouldRing(call)) ringer.start();
     if (document.visibilityState === 'hidden') notifyIncoming(call);
   }
   if (isCapacitorAndroid) {
-    document.addEventListener('visibilitychange', syncIncomingAlert);
-    onScopeDispose(() => document.removeEventListener('visibilitychange', syncIncomingAlert));
+    const onVisibility = () => {
+      syncIncomingAlert();
+      const { phase, call } = state.value;
+      // A suspended WebView may have missed the background service's hangup.
+      if (!document.hidden && phase === 'incoming' && call) void recoverInvite(call.roomId);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    onScopeDispose(() => document.removeEventListener('visibilitychange', onVisibility));
   }
 
   const client = createVoiceCallClient({ api, userId,
